@@ -26,7 +26,7 @@ export const exportHistory = (): Promise<{ name: string; blob: Blob }> =>
       for (const summary of sessions) {
         const session = Object.hasOwn(sessionCache, summary.id)
           ? sessionCache[summary.id]
-          : await db.loadSession(summary.id, true)
+          : (await db.loadSession(summary.id, { forExport: true })).session
         if (!session) {
           throw new Error(`History session disappeared during export: ${summary.id}`)
         }

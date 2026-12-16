@@ -1,3 +1,4 @@
+import { getAbortReason, throwIfAborted } from '../../utils/abort.js'
 import { call, json } from '../account.js'
 import { toSessionSummary, type Session, type SessionSummary } from './types.js'
 
@@ -19,17 +20,61 @@ function ordered<T>(id: string, run: () => Promise<T>) {
   return task
 }
 export class Conflict extends Error {}
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await call(path, init)
-  if (response.status === 409) {
-    throw new Conflict()
-  }
-  if (!response.ok) {
-    throw new Error('Cloud storage error ' + response.status)
-  }
-  return (await response.json()) as T
+export class Generating extends Error {}
+
+// Cancel the wait, not an already submitted write. Errors from that write are
+// handled by its original caller, independently of this read.
+function waitFor(task: number | Promise<unknown>, signal?: AbortSignal | null) {
+  return new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const cancel = () => {
+      clearTimeout(timer)
+      if (signal) {
+        reject(getAbortReason(signal))
+      }
+    }
+    const done = () => {
+      signal?.removeEventListener('abort', cancel)
+      resolve()
+    }
+    if (signal?.aborted) {
+      cancel()
+      return
+    }
+    signal?.addEventListener('abort', cancel, { once: true })
+    if (typeof task === 'number') {
+      timer = setTimeout(done, task)
+    } else {
+      void task.then(done, done)
+    }
+  })
 }
-const remember = (list: Summary[]) => {
+
+// Aborting fetch does not acknowledge that the server has committed the partial
+// reply. Retry only a reported live lock, replaying the exact same revision.
+const lockDelays = [80, 160, 320, 640]
+async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    const response = await call(path, init)
+    if (response.status === 409) {
+      const body = await response.json().catch(() => null)
+      if (body?.error?.message !== 'generating') {
+        throw new Conflict()
+      }
+      if (attempt >= lockDelays.length) {
+        throw new Generating()
+      }
+      await waitFor(lockDelays[attempt], init?.signal)
+      continue
+    }
+    if (!response.ok) {
+      throw new Error('Cloud storage error ' + response.status)
+    }
+    return (await response.json()) as T
+  }
+}
+
+export const remember = (list: Summary[]) => {
   revisions.clear()
   for (const row of list) {
     revisions.set(row.id, row.revision)
@@ -41,20 +86,50 @@ export const revisionOf = (id: string) => revisions.get(id)
 export const setRevision = (id: string, value: string) => {
   revisions.set(id, value)
 }
-export const loadSessionSummaries = async () => remember(await api<Summary[]>('chats'))
+export const loadSessionSummaries = () => api<Summary[]>('chats')
 
-export async function loadSession(id: string, forExport = false) {
-  await pending.get(id)
-  for (;;) {
-    const result = await api<{ session: Session; revision: string; active: boolean }>(chatPath(id))
-    if (!result.active || forExport) {
-      if (!forExport) {
-        revisions.set(id, result.revision)
+type Snapshot = { session: Session; revision: string; active: boolean }
+
+// A read never updates revisions. Only the store can tell whether a response
+// still belongs to the selected conversation and the current history epoch.
+export async function loadSession(
+  id: string,
+  options: { signal?: AbortSignal; forExport?: boolean } = {}
+) {
+  const controller = new AbortController()
+  const { signal } = controller
+  const abort = () => controller.abort()
+  const timer = setTimeout(abort, 315000)
+  if (options.signal?.aborted) {
+    abort()
+  } else {
+    options.signal?.addEventListener('abort', abort, { once: true })
+  }
+  try {
+    for (;;) {
+      throwIfAborted(signal)
+      const write = pending.get(id)
+      if (write) {
+        await waitFor(write, signal)
+        continue
       }
-      return result.session
+      const before = revisionOf(id)
+      const result = await api<Snapshot>(chatPath(id), { signal })
+      throwIfAborted(signal)
+      if (options.forExport) {
+        return result
+      }
+      if (pending.has(id) || before !== revisionOf(id)) {
+        continue
+      }
+      if (!result.active) {
+        return result
+      }
+      await waitFor(1200, signal)
     }
-    // Another device is generating. Never turn its live reply into a stopped one.
-    await new Promise((resolve) => setTimeout(resolve, 1200))
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', abort)
   }
 }
 

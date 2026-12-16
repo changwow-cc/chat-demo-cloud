@@ -1,8 +1,9 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { readFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { isIP } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
-import Fastify, { type FastifyReply } from 'fastify'
+import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import { readServerSentEvents } from '../src/services/api/sse.js'
 import { readMessageEvent } from '../src/services/api/parseEvent.js'
@@ -58,8 +59,12 @@ export class Problem extends Error {
   }
 }
 
-export const httpService = () => {
+export const httpService = (trustedProxy?: string) => {
+  if (trustedProxy && !isIP(trustedProxy)) {
+    throw new Error('TRUSTED_PROXY_IP must identify one proxy address')
+  }
   const app = Fastify({
+    trustProxy: trustedProxy || false,
     logger: false,
     bodyLimit: 4 * MiB,
     requestTimeout: 90000,
@@ -81,19 +86,33 @@ export const httpService = () => {
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
       )
   })
-  // Bound concurrent body parsing on low-memory machines, before buffering binary uploads.
-  let buffered = 0
+  // Parser slots end before the handler starts. A binary body can stay live while
+  // being forwarded, so it also needs a separate, longer-lived memory limit.
+  const parsing = new Set<FastifyRequest>()
+  const uploads = new Set<FastifyRequest>()
+  const release = (req: FastifyRequest) => {
+    parsing.delete(req)
+    uploads.delete(req)
+  }
   app.addHook('onRequest', async (req, reply) => {
     if (!['POST', 'PUT', 'PATCH'].includes(req.method)) {
       return
     }
-    if (buffered >= 8) {
+    const binary = mediaType(req.headers['content-type']) === 'application/octet-stream'
+    if (parsing.size >= 8 || (binary && uploads.size >= 3)) {
       throw new Problem(429, 'busy')
     }
-    buffered++
-    reply.raw.once('close', () => {
-      buffered--
-    })
+    parsing.add(req)
+    if (binary) {
+      uploads.add(req)
+    }
+    reply.raw.once('close', () => release(req))
+  })
+  app.addHook('preHandler', async (req) => {
+    parsing.delete(req)
+  })
+  app.addHook('onError', async (req) => {
+    release(req)
   })
   app.setNotFoundHandler((_req, reply) => reply.code(404).send({ error: { message: 'not_found' } }))
   app.setErrorHandler((error, _req, reply) => {
@@ -120,6 +139,23 @@ export const httpService = () => {
   return app
 }
 
+export const mediaType = (value: string | null | undefined) =>
+  value?.split(';', 1)[0].trim().toLowerCase()
+
+// Only request validation errors may be attributed to the caller.
+export async function upstreamJson<T>(response: Response, schema: z.ZodType<T>) {
+  try {
+    return schema.parse(await response.json())
+  } catch {
+    throw new Problem(502, 'invalid_upstream_response')
+  }
+}
+
+export const healthProbe = (req: FastifyRequest) =>
+  req.method === 'GET' &&
+  req.url === '/healthz' &&
+  ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.raw.socket.remoteAddress ?? '')
+
 export const uploadName = (value: unknown) => {
   try {
     const name = decodeURIComponent(z.string().max(2048).parse(value))
@@ -145,10 +181,16 @@ export function deadline(reply: FastifyReply, milliseconds = 300_000) {
   return AbortSignal.any([controller.signal, AbortSignal.timeout(milliseconds)])
 }
 
+export const timedOut = (signal?: AbortSignal | null) =>
+  signal?.aborted && signal.reason?.name === 'TimeoutError'
+
 export const safeFetch = async (url: string, init: RequestInit, transport = fetch) => {
   try {
     return await transport(url, { ...init, redirect: 'error' })
   } catch {
+    if (timedOut(init.signal)) {
+      throw new Problem(504, 'upstream_timeout')
+    }
     throw new Problem(502, 'upstream_unavailable')
   }
 }
@@ -157,12 +199,20 @@ export const eventFrame = (event: MessageStreamEvent) =>
   'event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n'
 export const errorFrame = 'event: error\ndata: {"error":{"message":"stream_interrupted"}}\n\n'
 
+export const timeoutFrame = 'event: error\ndata: {"error":{"message":"upstream_timeout"}}\n\n'
+
 export async function* events(response: Response, signal: AbortSignal, forbidden: string) {
-  if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
+  if (!response.body || mediaType(response.headers.get('content-type')) !== 'text/event-stream') {
     throw new Problem(502)
   }
   for await (const frame of readServerSentEvents(response.body, signal)) {
     const payload: unknown = JSON.parse(frame.data)
+    if (
+      frame.event === 'error' &&
+      (payload as { error?: { message?: string } } | null)?.error?.message === 'upstream_timeout'
+    ) {
+      throw new Problem(504, 'upstream_timeout')
+    }
     if (
       frame.event === 'error' ||
       JSON.stringify(payload).includes(forbidden) ||

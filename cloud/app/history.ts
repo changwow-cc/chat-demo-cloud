@@ -81,6 +81,24 @@ export function historyRoutes(app: FastifyInstance, db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS receipts(
       uid INTEGER NOT NULL, handle TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(uid,handle));
   `)
+  // A seven-day upstream expiry does not invalidate the owner's local copy.
+  // Backfill references once so old chats remain editable after cleanup.
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipt_refs'").get()) {
+    transaction(db, () =>
+      db.exec(`
+      CREATE TABLE receipt_refs(
+        uid INTEGER NOT NULL, stage TEXT NOT NULL, chat TEXT NOT NULL, handle TEXT NOT NULL,
+        PRIMARY KEY(uid,stage,chat,handle),
+        FOREIGN KEY(uid,stage,chat) REFERENCES chats(uid,stage,id) ON DELETE CASCADE ON UPDATE CASCADE);
+      CREATE INDEX by_receipt ON receipt_refs(uid,handle);
+      INSERT OR IGNORE INTO receipt_refs
+        SELECT c.uid,c.stage,c.id,json_extract(f.value,'$.serverId')
+          FROM chats c, json_each(c.data,'$.messages') m, json_each(m.value,'$.files') f
+         WHERE json_extract(m.value,'$.role')='user' AND f.type='object'
+           AND json_extract(f.value,'$.serverId') IS NOT NULL;
+    `)
+    )
+  }
   // Exactly one app process per database. Do not hold a SQLite transaction while generating.
   const running = new Map<string, Set<string>>()
   function busy(uid: number, chat?: string) {
@@ -101,6 +119,10 @@ export function historyRoutes(app: FastifyInstance, db: DatabaseSync) {
     db.prepare("DELETE FROM chats WHERE stage<>'' AND written<?").run(cutoff)
     db.prepare(`DELETE FROM originals WHERE written<? AND (stage<>'' OR NOT EXISTS(
       SELECT 1 FROM refs WHERE uid=originals.uid AND stage='' AND file=originals.id))`).run(cutoff)
+    db.prepare(`DELETE FROM receipts WHERE created<? AND NOT EXISTS(
+      SELECT 1 FROM receipt_refs WHERE uid=receipts.uid AND handle=receipts.handle)`).run(
+      Date.now() - 7 * 86400000
+    )
   }
   cleanStale()
   const cleanup = setInterval(cleanStale, 3600000)
@@ -177,6 +199,8 @@ export function historyRoutes(app: FastifyInstance, db: DatabaseSync) {
       )
       db.prepare('DELETE FROM refs WHERE uid=? AND stage=? AND chat=?').run(uid, stage, id)
       const insert = db.prepare('INSERT OR IGNORE INTO refs VALUES(?,?,?,?)')
+      db.prepare('DELETE FROM receipt_refs WHERE uid=? AND stage=? AND chat=?').run(uid, stage, id)
+      const remember = db.prepare('INSERT OR IGNORE INTO receipt_refs VALUES(?,?,?,?)')
       const owns = db.prepare('SELECT 1 FROM receipts WHERE uid=? AND handle=?')
       const ids = new Set<string>()
       for (const item of session.messages) {
@@ -188,6 +212,9 @@ export function historyRoutes(app: FastifyInstance, db: DatabaseSync) {
           for (const f of item.files) {
             if (f.serverId && (stage || !owns.get(uid, f.serverId))) {
               throw new Problem(403, 'invalid_file')
+            }
+            if (f.serverId) {
+              remember.run(uid, stage, id, f.serverId)
             }
             insert.run(uid, stage, id, f.id)
           }

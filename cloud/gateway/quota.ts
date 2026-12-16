@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
+import type { EstimateDetails } from './estimate.js'
 import { Problem, transaction, usage } from '../common.js'
 
 // Amounts are integer micro-yuan. Use peak rates, no temporary discounts.
@@ -17,6 +18,7 @@ export const policy = z.object({
   MONTHLY_REQUESTS: limit.default(5000),
   REQUESTS_PER_MINUTE: limit.default(20),
   CONCURRENCY: limit.max(10).default(5),
+  DOCUMENT_FALLBACK_PAGES: limit.max(1000).default(100),
   MAX_OUTPUT_TOKENS: limit.max(65536).default(8192),
 })
 
@@ -32,11 +34,21 @@ export function createLedger(db: DatabaseSync, config: z.infer<typeof policy>) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS ledger(
       id INTEGER PRIMARY KEY, started INTEGER NOT NULL, day TEXT NOT NULL,
-      operation TEXT NOT NULL, micros INTEGER NOT NULL, status TEXT NOT NULL);
+      operation TEXT NOT NULL, micros INTEGER NOT NULL, status TEXT NOT NULL,
+      hold_micros INTEGER, details TEXT);
     CREATE INDEX IF NOT EXISTS entries_day ON ledger(day);
     CREATE INDEX IF NOT EXISTS entries_start ON ledger(started);
     UPDATE ledger SET status='uncertain' WHERE status='running';
   `)
+  // Existing reservations remain chargeable after an in-place upgrade.
+  const columns = db.prepare('PRAGMA table_info(ledger)').all()
+  if (!columns.some((column) => column.name === 'hold_micros')) {
+    transaction(db, () => {
+      db.exec(
+        'ALTER TABLE ledger ADD COLUMN hold_micros INTEGER; ALTER TABLE ledger ADD COLUMN details TEXT'
+      )
+    })
+  }
   let active = 0
   function totals(from: string) {
     return db
@@ -45,7 +57,7 @@ export function createLedger(db: DatabaseSync, config: z.infer<typeof policy>) {
       )
       .get(from) as { count: number; micros: number }
   }
-  function reserve(operation: string, hold: number, now = Date.now()) {
+  function reserve(operation: string, hold: number, now = Date.now(), details?: EstimateDetails) {
     if (active >= config.CONCURRENCY) {
       throw new Problem(429, 'busy')
     }
@@ -69,21 +81,22 @@ export function createLedger(db: DatabaseSync, config: z.infer<typeof policy>) {
       }
       return db
         .prepare(
-          "INSERT INTO ledger(started,day,operation,micros,status) VALUES(?,?,?,?,'running')"
+          "INSERT INTO ledger(started,day,operation,micros,status,hold_micros,details) VALUES(?,?,?,?,'running',?,?)"
         )
-        .run(now, day, operation, hold).lastInsertRowid
+        .run(now, day, operation, hold, hold, JSON.stringify(details ?? {})).lastInsertRowid
     })
     active++
     let complete = false
-    return (cost?: number) => {
+    return (cost?: number, tokens?: z.infer<typeof usage>) => {
       if (complete) {
         return
       }
       complete = true
       active--
-      db.prepare('UPDATE ledger SET micros=?, status=? WHERE id=?').run(
+      db.prepare('UPDATE ledger SET micros=?, status=?, details=? WHERE id=?').run(
         cost ?? hold,
         cost === undefined ? 'uncertain' : 'settled',
+        JSON.stringify({ ...details, usage: tokens }),
         id
       )
     }

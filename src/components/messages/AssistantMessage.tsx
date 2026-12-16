@@ -91,7 +91,7 @@ export const AssistantMessage = memo(function AssistantMessage({
       ) : notice ? (
         <div className={styles.notice}>
           <IconWarningOutline16 />
-          <span>{notice.text} </span>
+          <span>{notice.text}</span>
         </div>
       ) : null}
       {!streaming && !refused && view.searchResults.length > 0 ? (

@@ -16,28 +16,31 @@
 
 1. 公网只提供 Caddy 的 HTTPS 站点和 HTTP 跳转。宿主机仅在回环地址发布应用端口。网关没有发布端口，双方经专用 Docker 网络通信。两个容器各有出站网络，配置没有限制所有外连。参考 [Docker 端口发布](https://docs.docker.com/engine/network/port-publishing/)。
 2. 应用校验登录态，从已保存的会话重建请求，向网关发送共享私有 Key。网关校验摘要，固定上游 HTTPS 地址、模型和参数，禁止跟随重定向。只接受聊天、上传、识别和合成。上游错误转换成固定错误码，流式事件解析后再发送。没有通用转发、管理或远程查看密钥的接口。
-3. 私有 Key 由本机独立随机生成。换官方 Key 不影响用户密码和私有 Key。浏览器和应用镜像都不需要官方 Key。请保持密钥目录私有，避免将密钥写入镜像构建参数、版本库、工单或请求日志。文件型 [Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/) 仍以明文保存在宿主机。泄露后执行[轮换操作](../README.zh-CN.md#日常管理)，并核对消费记录。
-4. 两个容器共用内核，网关端口也可从宿主机访问。应用进程被控制时，攻击者能读取聊天、使用私有 Key、消耗剩余额度。网关进程或宿主机被控制时，官方 Key 面临泄露。禁止挂载 Docker socket、共享宿主机目录或给容器特权。参考 [Docker 安全模型](https://docs.docker.com/engine/security/)。
+3. 私有 Key 由本机独立随机生成。换官方 Key 不影响用户密码和私有 Key。浏览器和应用镜像都不需要官方 Key。请保持密钥目录私有，避免将密钥写入镜像构建参数、版本库、工单或请求日志。文件型 [Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/) 仍以明文保存在宿主机。泄露后执行[轮换操作](../README.zh-CN.md#轮换密钥)，并核对消费记录。
+4. 两个容器共用内核，网关端口也可从宿主机访问。应用进程被控制时，攻击者能读取聊天、使用私有 Key、消耗剩余额度。网关进程或宿主机被控制时，官方 Key 面临泄露。禁止挂载 Docker socket、共享宿主机目录或给容器特权。基础镜像按多平台清单摘要固定，更新 Node 或基础系统时请同步核查摘要并重新构建。参考 [Docker 安全模型](https://docs.docker.com/engine/security/)。
 5. 未来分机时保留同一套网关协议，把应用的 GATEWAY_BASE_URL 改为独立的 HTTPS 地址。限制访问源，采用私网或双向 TLS，迁移完整网关账本并轮换私有 Key。停止旧网关，避免重复额度。同机明文内部连接不能直接迁移到公网。
 
 ## 登录与账号隔离
 
-- 只允许管理员通过命令行建号。密码使用随机盐和 Argon2id，内存 32 MiB，迭代 3 次，并行度 1。登录尝试按账号、连接来源和全局限流。应用不信任客户端传来的转发 IP，Caddy 后的用户可能共享来源限额。参考 [OWASP 密码存储指南](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)。
+- 只允许管理员通过命令行建号。密码使用随机盐和 Argon2id，内存 32 MiB，迭代 3 次，并行度 1。登录尝试按账号、连接来源和全局限流。每分钟全站 40 次、每个来源 12 次、每个账号 6 次，改密使用独立的每账号 6 次限额。密码校验和更新最多同时处理两个。默认开发环境忽略转发头。Compose 通过 `TRUSTED_PROXY_IP` 限定信任的入口网桥地址。保持应用只绑定回环，并确保宿主机可信。生产环境的 [Caddy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy) 默认丢弃客户端伪造的转发信息，[Fastify](https://fastify.dev/docs/latest/Reference/Server/#trustproxy) 只信任指定代理。实际连接来源不一致时会回退到连接 IP，可能共享限额。参考 [OWASP 密码存储指南](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)。
 - HTTPS 使用 Secure、HttpOnly、SameSite=Strict 的 __Host-chat Cookie，有效期七天。数据库只存令牌摘要。写请求校验完整 Origin 和自定义请求头。登录后各标签页还需携带与当前登录态绑定的值，避免换账号后旧标签页写入新账号。退出撤销当前令牌，改密与管理员撤销会使该账号全部现有令牌失效。参考 [OWASP 会话管理指南](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)。
 - 不接收前端指定的账号。相同会话 ID 或文件 ID 在两个账号下独立。上游账号内的文件可跨 Key 共享，因此网关返回随机句柄，应用把句柄归属绑定到上传账号，保存时逐项检查。导入不能复用已有上游句柄。参考 [DeepSeek Files API](https://api-docs.deepseek.com/zh-cn/guides/files_api/) 和 [OWASP 对象级授权](https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/)。
-- 服务器不缓存 API 响应，页面限制脚本与连接来源。远程图片仍可能向图片站点暴露浏览者的网络地址。恶意同源脚本、浏览器扩展或已解锁设备仍可能以用户身份操作。会话数据、下载的 ZIP 和备份都应作为隐私数据保管。
+- API 和入口 HTML 返回 `no-store`。只有路径包含内容哈希的静态资源允许缓存一年。页面限制脚本与连接来源。远程图片仍可能向图片站点暴露浏览者的网络地址。恶意同源脚本、浏览器扩展或已解锁设备仍可能以用户身份操作。会话数据、下载的 ZIP 和备份都应作为隐私数据保管。
 
 ## 计费边界
 
-每天和每月按请求开始时的北京时间统计。网关在 SQLite 写事务中检查次数、金额和频率并预占，再请求上游。账本独立于应用。拒绝转发的请求不入账，已转发的请求即使上游返回 4xx 也占一次。正常返回按收到的用量结算。断流且没有完整用量、网络异常和重启前的在途记录保留预占，标为 uncertain。状态命令见[日常管理](../README.zh-CN.md#日常管理)。
+每天和每月按请求开始时的北京时间统计。网关在 SQLite 写事务中检查次数、金额和频率并预占，再请求上游。账本独立于应用。拒绝转发的请求不入账，已转发的请求即使上游返回 4xx 也占一次。正常返回按收到的用量结算。断流且没有完整用量、网络异常和重启前的在途记录保留预占，标为 uncertain。按天核对时使用[逐笔明细](../README.zh-CN.md#核对某一天的费用)。
 
 | 功能 | 账本算法 |
 |---|---|
-| deepseek-flash | 按请求字节、额外上下文余量和最大输出预占。收到完整用量时，按每百万 Token 输入未命中 2 元、命中 0.04 元、输出 8 元计算。详见[官方价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) |
-| 文档精细解析 | 上传响应没有实际页数，按 1000 页上限计 1.5 元。普通文件上传计请求次数，文件作为上下文的 Token 随模型请求另计。见[文档解析](https://api-docs.deepseek.com/zh-cn/guides/document_parsing/) |
+| deepseek-flash | 按请求字节、4096 个额外输入 Token、各附件、搜索余量和最大输出预占。收到完整用量时，按每百万 Token 输入未命中 2 元、命中 0.04 元、输出 8 元计算。详见[官方价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) |
+| 图片与普通文件 | 上传计次数。每次引用图片按[单张上限 1024 Token](https://api-docs.deepseek.com/zh-cn/guides/vision/)预占。普通文本按字节数估算，最少 1024 Token，表格及电子书转码时最少 65536 Token。升级前已上传且缺少估算的文档按 65536 Token 预占 |
+| 文档精细解析 | 官方按每 1000 页 1.5 元计价。PDF 可直接读取的页面对象数与页树计数一致时以此估算，记为 `pdf-tree`。不展开压缩对象。其他情况（包括 Word、PPT）记为 `fallback`，默认按 100 页估算，`DOCUMENT_FALLBACK_PAGES` 可以调整。上传成功计入估算金额，每次对话引用另按每页 2048 个输入 Token 预占。见[文件解析](https://api-docs.deepseek.com/zh-cn/guides/document_parsing/) |
 | 语音 | 识别按 120 秒计 0.026 元。合成按每万字符 3 元估算，汉字按两个字符。见[语音合成](https://api-docs.deepseek.com/zh-cn/guides/tts/) |
 
-**人民币限额控制的是估算值。** 文件实际上下文、工具产生的额外 Token、取消后的计费和供应商价格变化都可能让真实金额超过预占。缓存命中、时段折扣和短语音也可能让实付更低。最后一次结算超过限额时会拦截后续请求。共享官方 Key 在别处的消费无法计入。若必须限制最大损失，请使用独立低余额供应商账户，关闭自动充值或使用供应商侧硬上限（如有）。定期对照官方账单和 [quota.ts](../cloud/gateway/quota.ts)，调价后同步复核 [service.ts](../cloud/gateway/service.ts)。
+例如，三份 PDF 均估算为 1 页时，网关共计入 0.0045 元解析费用。如果三份都无法确认页数，默认计入 0.45 元。文档页数、每页 Token 和普通文件估算均可能偏高或偏低。若主要上传大型扫描件，可将兜底值调高。附件在历史上下文中重复出现时会逐次计算。
+
+**人民币限额控制的是估算值。** 文件实际上下文、工具产生的额外 Token、取消后的计费和供应商价格变化都可能让真实金额超过预占。缓存命中、时段折扣和短语音也可能让实付更低。最后一次结算超过限额时会拦截后续请求。共享官方 Key 在别处的消费无法计入。若必须限制最大损失，请使用独立低余额供应商账户，关闭自动充值或使用供应商侧硬上限（如有）。定期对照官方账单和 [quota.ts](../cloud/gateway/quota.ts)、[estimate.ts](../cloud/gateway/estimate.ts)，调价后同步复核 [service.ts](../cloud/gateway/service.ts)。
 
 ## 上线验收
 

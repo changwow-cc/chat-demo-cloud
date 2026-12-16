@@ -58,11 +58,12 @@ jobs:
         run: |
           openssl rand -hex 32 | bash deploy/keys.sh
           docker compose config --quiet
-          docker compose up -d --build
+          docker compose up -d --build --wait --wait-timeout 120
           curl --fail --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:3000/ > /dev/null
           docker compose exec -T app node build/cloud/app/user.js create smoke > /dev/null
           docker compose exec -T app sh -ec 'test ! -f /run/secrets/official_key && test ! -S /var/run/docker.sock'
           docker compose exec -T gateway sh -ec 'test ! -f /run/secrets/gateway_key'
           docker compose exec -T gateway node build/cloud/gateway/status.js
           bash deploy/backup.sh
+          (cd backups/* && sha256sum -c SHA256SUMS)
           docker compose down

@@ -22,18 +22,27 @@ services:
       target: app
     image: chat-demo-app:local
     mem_limit: 680m
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.status===204?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
     ports:
       - "127.0.0.1:3000:3000"
     networks: [entry, backend]
     environment:
       APP_ORIGIN: ${APP_ORIGIN:?Set APP_ORIGIN in .env}
+      TRUSTED_PROXY_IP: "${ENTRY_NETWORK_PREFIX:-172.30.73}.1"
       GATEWAY_BASE_URL: http://gateway:3001
       GATEWAY_KEY_FILE: /run/secrets/gateway_key
       NODE_OPTIONS: --max-old-space-size=320
     secrets: [gateway_key]
     volumes:
       - chat_data:/data
-    depends_on: [gateway]
+    depends_on:
+      gateway:
+        condition: service_healthy
 
   gateway:
     <<: *service
@@ -42,12 +51,19 @@ services:
       context: .
       target: gateway
     mem_limit: 460m
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/healthz').then(r=>process.exit(r.status===204?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
     networks: [backend, upstream]
     environment:
       GATEWAY_KEY_HASH_FILE: /run/secrets/gateway_key_hash
       DEEPSEEK_API_KEY_FILE: /run/secrets/official_key
       DAILY_CNY: ${DAILY_CNY:-5}
       MONTHLY_CNY: ${MONTHLY_CNY:-50}
+      DOCUMENT_FALLBACK_PAGES: ${DOCUMENT_FALLBACK_PAGES:-100}
       DAILY_REQUESTS: ${DAILY_REQUESTS:-300}
       MONTHLY_REQUESTS: ${MONTHLY_REQUESTS:-5000}
       REQUESTS_PER_MINUTE: ${REQUESTS_PER_MINUTE:-20}
@@ -59,7 +75,11 @@ services:
       - gateway_data:/data
 
 networks:
-  entry: {}
+  entry:
+    ipam:
+      config:
+        - subnet: "${ENTRY_NETWORK_PREFIX:-172.30.73}.0/24"
+          gateway: "${ENTRY_NETWORK_PREFIX:-172.30.73}.1"
   backend:
     internal: true
   upstream: {}

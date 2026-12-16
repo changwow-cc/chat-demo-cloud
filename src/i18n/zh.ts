@@ -16,6 +16,7 @@ export const zh = {
   accountFailed: '操作失败，请核对密码或稍后重试',
   cloudConflict: '云端对话已变更，请复制未保存的内容再刷新。',
   reloadChat: '刷新页面',
+  streamTimeout: '生成超时，请重试或缩短提问。',
   streamFailed: '回复中断，请重试',
   welcomeMessageChat250808: '今天有什么可以帮到你？',
   contentCaveat: '内容由 AI 生成，请仔细甄别',

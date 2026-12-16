@@ -25,7 +25,7 @@ docker compose up -d
 docker compose exec -T app node build/cloud/app/user.js create alice
 ```
 
-Give the initial password to the account holder privately. Configure the host's Caddy service using [the example site block](deploy/Caddyfile) and your domain. The app binds to the host's loopback port 3000. Keep gateway port 3001 unpublished. Run one replica of each service. On small machines, consider building the images elsewhere and transferring them to the host.
+Give the initial password to the account holder privately. Configure the host's Caddy service using [the example site block](deploy/Caddyfile) and your domain. The app binds to the host's loopback port 3000. The entry bridge uses `172.30.73.0/24` by default. Change `ENTRY_NETWORK_PREFIX` if that range overlaps your networks. The app trusts forwarded addresses only from this bridge's gateway. Keep gateway port 3001 unpublished. Run one replica of each service. On small machines, consider building the images elsewhere and transferring them to the host.
 
 See the [deployment guide in Chinese](README.zh-CN.md) for account management, key rotation, backups, and recovery. Use `bash deploy/backup.sh` to snapshot both databases. Encrypt snapshots and keep copies off the host, separate from the keys.
 
@@ -33,7 +33,7 @@ See the [deployment guide in Chinese](README.zh-CN.md) for account management, k
 
 The administrator can read stored data. DeepSeek processes submitted content, including selected files and speech. Deleting a chat does not immediately remove provider copies or backups. ZIP import replaces that account's history. ZIP exports include original images when available and omit original non-image files. Export from the original static app first to migrate browser-only history.
 
-The default site-wide budgets are CNY 5 per day and CNY 50 per month, using Beijing time. These estimates can differ from the [provider's bill](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) due to tools, files, interrupted calls, and price changes. Use provider-side controls for a firm financial limit. Both containers share a host and trust its administrators.
+The default site-wide budgets are CNY 5 per day and CNY 50 per month, using Beijing time. These estimates can differ from the [provider's bill](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) due to tools, files, interrupted calls, and price changes. Image reservations use up to 1,024 tokens per image. For documents without a readable PDF page count, `DOCUMENT_FALLBACK_PAGES` defaults to 100. Inspect a single day with `docker compose exec -T gateway node build/cloud/gateway/status.js YYYY-MM-DD`. The report separates reserved and estimated costs. Use provider-side controls for a firm financial limit. Both containers share a host and trust its administrators.
 
 ## Development
 

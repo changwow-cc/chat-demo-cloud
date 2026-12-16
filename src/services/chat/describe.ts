@@ -26,6 +26,9 @@ export const describeReply = (reply: AssistantMessage): Notice | null => {
     if (kind === 'upload') {
       return { text: message || translate('uploadFileStatusFailed') }
     }
+    if (message === 'upstream_timeout' || status === 504) {
+      return { text: translate('streamTimeout') }
+    }
     if (message === 'stream_interrupted') {
       return { text: translate('streamFailed') }
     }

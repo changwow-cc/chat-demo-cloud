@@ -19,6 +19,7 @@ export const en = {
   accountFailed: 'Check your password or try again later.',
   cloudConflict: 'This chat changed elsewhere. Copy unsaved text before reloading.',
   reloadChat: 'Reload',
+  streamTimeout: 'The response timed out. Try again or shorten your message.',
   streamFailed: 'Response interrupted. Please try again.',
   welcomeMessageChat250808: 'How can I help you?',
   contentCaveat: 'AI-generated, for reference only',

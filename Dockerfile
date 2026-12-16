@@ -1,4 +1,6 @@
-FROM node:24-bookworm-slim AS base
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS node-base
+
+FROM node-base AS base
 WORKDIR /opt/chat
 RUN npm install --global pnpm@10.34.10 --no-audit --no-fund
 COPY package.json pnpm-lock.yaml ./
@@ -16,7 +18,7 @@ RUN pnpm build:cloud
 FROM build AS frontend
 RUN pnpm build
 
-FROM node:24-bookworm-slim AS runtime
+FROM node-base AS runtime
 WORKDIR /opt/chat
 ENV NODE_ENV=production HOST=0.0.0.0 DATA_DIR=/data
 RUN mkdir /data && chown node:node /data

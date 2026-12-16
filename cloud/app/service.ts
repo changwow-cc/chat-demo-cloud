@@ -13,6 +13,11 @@ import {
   events,
   filePurpose,
   httpService,
+  healthProbe,
+  timedOut,
+  timeoutFrame,
+  mediaType,
+  upstreamJson,
   inputFile,
   safeFetch,
   speech,
@@ -25,10 +30,17 @@ import { getVisibleMessages } from '../../src/services/chat/branches.js'
 import { applyEvent, settleReply, toRequestMessages } from '../../src/services/chat/reply.js'
 import type { AssistantMessage } from '../../src/services/chat/types.js'
 
-type Config = { origin: string; gateway: string; key: string; staticRoot?: string }
+type Config = {
+  origin: string
+  gateway: string
+  key: string
+  staticRoot?: string
+  trustedProxy?: string
+  requestTimeoutMs?: number
+}
 
 export function application(db: DatabaseSync, config: Config) {
-  const app = httpService()
+  const app = httpService(config.trustedProxy)
   const origin = new URL(config.origin)
   const target = new URL(config.gateway)
   if (
@@ -50,7 +62,24 @@ export function application(db: DatabaseSync, config: Config) {
   ) {
     throw new Error('Invalid gateway origin')
   }
+  app.get('/healthz', async (req, reply) => {
+    if (!healthProbe(req)) {
+      throw new Problem(404)
+    }
+    db.prepare('SELECT 1 FROM chats LIMIT 1').get()
+    return reply.code(204).send()
+  })
   if (config.staticRoot) {
+    app.addHook('onSend', async (req, reply, payload) => {
+      if (
+        ['GET', 'HEAD'].includes(req.method) &&
+        [200, 304].includes(reply.statusCode) &&
+        /^\/static\/(?:[\w-]+\/)*[\w.-]+\.[a-f0-9]{8}\.[\w]+$/.test(req.url.split('?', 1)[0])
+      ) {
+        reply.header('Cache-Control', 'public, max-age=31536000, immutable')
+      }
+      return payload
+    })
     app.register(fastifyStatic, { root: config.staticRoot, cacheControl: false, dotfiles: 'deny' })
   }
   app.register(
@@ -68,7 +97,7 @@ export function application(db: DatabaseSync, config: Config) {
         body: BodyInit,
         headers: Record<string, string> = { 'Content-Type': 'application/json' }
       ) => {
-        const signal = deadline(reply)
+        const signal = deadline(reply, config.requestTimeoutMs)
         const day = today()
         const response = await safeFetch(config.gateway + '/v1/' + kind, {
           method: 'POST',
@@ -77,7 +106,7 @@ export function application(db: DatabaseSync, config: Config) {
           signal,
         })
         if (!response.ok) {
-          const status = [400, 402, 413, 429].includes(response.status) ? response.status : 502
+          const status = [400, 402, 413, 429, 504].includes(response.status) ? response.status : 502
           if (status === 400) {
             const invalid = z
               .object({
@@ -94,6 +123,9 @@ export function application(db: DatabaseSync, config: Config) {
           if (!response.bodyUsed) {
             await response.body?.cancel()
           }
+          if (status === 504) {
+            throw new Problem(504, 'upstream_timeout')
+          }
           throw new Problem(status, status === 402 ? 'quota_exceeded' : 'gateway_error')
         }
         calls.run(uid, kind, day, 1, 0, 0)
@@ -106,7 +138,7 @@ export function application(db: DatabaseSync, config: Config) {
           'x-file-purpose': filePurpose.parse(req.headers['x-file-purpose']),
           'x-file-name': encodeURIComponent(uploadName(req.headers['x-file-name'])),
         })
-        const { id } = z.object({ id: z.uuid() }).parse(await response.json())
+        const { id } = await upstreamJson(response, z.object({ id: z.uuid() }))
         db.prepare('INSERT INTO receipts VALUES(?,?,?)').run(uid, id, Date.now())
         return { id }
       })
@@ -114,7 +146,7 @@ export function application(db: DatabaseSync, config: Config) {
         const { response } = await request(identity(req).uid, reply, 'asr', inputFile(req.body), {
           'Content-Type': 'application/octet-stream',
         })
-        const { text } = z.object({ text: z.string() }).parse(await response.json())
+        const { text } = await upstreamJson(response, z.object({ text: z.string() }))
         if (text.includes(config.key)) {
           throw new Problem(502)
         }
@@ -127,7 +159,8 @@ export function application(db: DatabaseSync, config: Config) {
           'tts',
           JSON.stringify(speech.parse(req.body))
         )
-        if (response.headers.get('content-type') !== 'application/octet-stream') {
+        if (mediaType(response.headers.get('content-type')) !== 'application/octet-stream') {
+          await response.body?.cancel()
           throw new Problem(502)
         }
         return reply.type('application/octet-stream').send(response.body)
@@ -177,7 +210,7 @@ export function application(db: DatabaseSync, config: Config) {
         const indexes = new Map<number, number>()
         let completed = false
         let saved = false
-        const finish = (status: 'done' | 'error' | 'stopped') => {
+        const finish = (status: 'done' | 'error' | 'stopped', message = 'stream_interrupted') => {
           if (completed) {
             return
           }
@@ -187,9 +220,7 @@ export function application(db: DatabaseSync, config: Config) {
               current,
               status,
               Date.now(),
-              status === 'error'
-                ? { kind: 'interrupted', message: 'stream_interrupted' }
-                : undefined
+              status === 'error' ? { kind: 'interrupted', message } : undefined
             )
             session.messages = session.messages.map((item) =>
               item.id === replyId ? settled : item
@@ -243,9 +274,13 @@ export function application(db: DatabaseSync, config: Config) {
               }
               yield eventFrame(event)
             }
-          } catch {
-            finish(signal.aborted ? 'stopped' : 'error')
-            yield saved ? errorFrame : saveError
+          } catch (error) {
+            if (completed) {
+              return
+            }
+            const timeout = timedOut(signal) || (error instanceof Problem && error.status === 504)
+            finish('error', timeout ? 'upstream_timeout' : 'stream_interrupted')
+            yield !saved ? saveError : timeout ? timeoutFrame : errorFrame
           } finally {
             finish('stopped')
           }

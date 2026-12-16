@@ -5,6 +5,10 @@ import type { FastifyReply } from 'fastify'
 import { z } from 'zod'
 import {
   httpService,
+  healthProbe,
+  timedOut,
+  timeoutFrame,
+  upstreamJson,
   Problem,
   MiB,
   digest,
@@ -20,6 +24,7 @@ import {
   uploadName,
   usage,
 } from '../common.js'
+import { type EstimateDetails, estimateChat, estimateFile, imageTokens } from './estimate.js'
 import { createLedger, policy, tokenCharge } from './quota.js'
 
 const base = 'https://api.deepseek.com'
@@ -95,9 +100,27 @@ export function gateway(
   const app = httpService()
   const ledger = createLedger(db, config)
   db.exec(
-    'CREATE TABLE IF NOT EXISTS uploads(id TEXT PRIMARY KEY, upstream TEXT NOT NULL, expires INTEGER NOT NULL)'
+    'CREATE TABLE IF NOT EXISTS uploads(id TEXT PRIMARY KEY, upstream TEXT NOT NULL, expires INTEGER NOT NULL, tokens INTEGER)'
   )
+  if (
+    !db
+      .prepare('PRAGMA table_info(uploads)')
+      .all()
+      .some((column) => column.name === 'tokens')
+  ) {
+    db.exec('ALTER TABLE uploads ADD COLUMN tokens INTEGER')
+  }
+  app.get('/healthz', async (req, reply) => {
+    if (!healthProbe(req)) {
+      throw new Problem(404)
+    }
+    db.prepare('SELECT 1 FROM ledger LIMIT 1').get()
+    return reply.code(204).send()
+  })
   app.addHook('onRequest', async (req) => {
+    if (healthProbe(req)) {
+      return
+    }
     const auth = req.headers.authorization
     if (!auth?.startsWith('Bearer ') || !equal(digest(auth.slice(7)), keyHash)) {
       throw new Problem(401)
@@ -110,10 +133,11 @@ export function gateway(
     path: string,
     hold: number,
     body: BodyInit,
-    headers: Record<string, string> = {}
+    headers: Record<string, string> = {},
+    details?: EstimateDetails
   ) {
     const signal = deadline(reply)
-    const finish = ledger.reserve(path, hold)
+    const finish = ledger.reserve(path, hold, Date.now(), details)
     reply.raw.once('close', () => finish())
     let response: Response
     try {
@@ -133,7 +157,7 @@ export function gateway(
     }
     if (!response.ok || !response.body) {
       finish(response.status >= 400 && response.status < 500 ? 0 : undefined)
-      const status = [400, 402, 413, 429].includes(response.status) ? response.status : 502
+      const status = [400, 402, 413, 429, 504].includes(response.status) ? response.status : 502
       if (status === 400 && path.endsWith('/messages')) {
         const message = await response.text().catch(() => '')
         if (/file_ids do not exist|file data not found|invalid file_id/i.test(message)) {
@@ -150,7 +174,7 @@ export function gateway(
   app.post('/v1/messages', async (req, reply) => {
     const { model, thinking, search, title, messages } = chat.parse(req.body)
     const expired = new Set<string>()
-    let hasFiles = false
+    let fileTokens = 0
     for (const message of messages) {
       if (message.role !== 'user' || typeof message.content === 'string') {
         continue
@@ -159,13 +183,14 @@ export function gateway(
         if (block.type === 'text') {
           continue
         }
-        hasFiles = true
         const row = db
-          .prepare('SELECT upstream FROM uploads WHERE id=? AND expires>?')
+          .prepare('SELECT upstream,tokens FROM uploads WHERE id=? AND expires>?')
           .get(block.source.file_id, Date.now())
         if (!row) {
           expired.add(block.source.file_id)
         } else {
+          // Include every reference, including repeated files from earlier turns.
+          fileTokens += block.type === 'image' ? imageTokens : Number(row.tokens ?? 65536)
           block.source.file_id = String(row.upstream)
         }
       }
@@ -186,36 +211,38 @@ export function gateway(
       max_tokens: config.MAX_OUTPUT_TOKENS,
       ...(title ? { title: { enabled: true } } : {}),
     })
-    // Files and remote tools can add tokens not present in the request bytes.
-    const inputEstimate = Math.min(
-      1048576,
-      Buffer.byteLength(body) + 4096 + (hasFiles ? 524288 : 0) + (search ? 65536 : 0)
+    const { hold, details } = estimateChat(body, fileTokens, search, config.MAX_OUTPUT_TOKENS)
+    const { response, signal, finish } = await call(
+      reply,
+      '/anthropic/v1/messages',
+      hold,
+      body,
+      {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        ...(fileTokens ? beta : {}),
+      },
+      details
     )
-    const hold = inputEstimate * 2 + config.MAX_OUTPUT_TOKENS * 8
-    const { response, signal, finish } = await call(reply, '/anthropic/v1/messages', hold, body, {
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-      ...(hasFiles ? beta : {}),
-    })
     async function* stream() {
-      let charge: number | undefined
+      let tokens: z.infer<typeof usage> | undefined
       try {
         for await (const event of events(response, signal, official)) {
           if (event.type === 'message_delta') {
             const result = usage.safeParse(event.usage)
             if (result.success) {
-              charge = tokenCharge(result.data)
+              tokens = result.data
             }
           }
           if (event.type === 'message_stop') {
-            finish(charge)
+            finish(tokens ? tokenCharge(tokens) : undefined, tokens)
           }
           yield eventFrame(event)
         }
       } catch {
-        yield errorFrame
+        yield timedOut(signal) ? timeoutFrame : errorFrame
       } finally {
-        finish(charge)
+        finish(tokens ? tokenCharge(tokens) : undefined, tokens)
       }
     }
     return reply.type('text/event-stream').send(Readable.from(stream()))
@@ -224,19 +251,29 @@ export function gateway(
   app.post('/v1/files', { bodyLimit: 16 * MiB }, async (req, reply) => {
     const purpose = filePurpose.parse(req.headers['x-file-purpose'])
     const name = uploadName(req.headers['x-file-name'])
+    const bytes = inputFile(req.body)
+    const { hold, tokens, details } = estimateFile(
+      bytes,
+      name,
+      purpose,
+      config.DOCUMENT_FALLBACK_PAGES
+    )
     const form = new FormData()
     form.append('purpose', purpose === 'image' ? 'user_data' : purpose)
     form.append('expires_after[anchor]', 'created_at')
     form.append('expires_after[seconds]', '604800')
-    form.append('file', new Blob([inputFile(req.body)]), name)
-    // Page count is not reported in the upload response. Reserve the 1000-page upper bound.
-    const hold = purpose === 'rich_layout_recognition' ? 1500000 : 0
-    const { response, finish } = await call(reply, '/files', hold, form)
+    form.append('file', new Blob([bytes]), name)
+    const { response, finish } = await call(reply, '/files', hold, form, {}, details)
     try {
-      const file = z.object({ id: z.string().regex(/^file-[\w-]+$/) }).parse(await response.json())
+      const file = await upstreamJson(response, z.object({ id: z.string().regex(/^file-[\w-]+$/) }))
       const id = randomUUID()
       db.prepare('DELETE FROM uploads WHERE expires<=?').run(Date.now())
-      db.prepare('INSERT INTO uploads VALUES(?,?,?)').run(id, file.id, Date.now() + 604800000)
+      db.prepare('INSERT INTO uploads(id,upstream,expires,tokens) VALUES(?,?,?,?)').run(
+        id,
+        file.id,
+        Date.now() + 604800000,
+        tokens
+      )
       finish(hold)
       return { id }
     } finally {
@@ -247,9 +284,16 @@ export function gateway(
   app.post('/v1/asr', { bodyLimit: 8 * MiB }, async (req, reply) => {
     const form = new FormData()
     form.append('file', new Blob([inputFile(req.body)]), 'recording.wav')
-    const { response, finish } = await call(reply, '/v1/tools/asr', 26000, form)
+    const { response, finish } = await call(
+      reply,
+      '/v1/tools/asr',
+      26000,
+      form,
+      {},
+      { basis: 'asr', seconds: 120 }
+    )
     try {
-      const { text } = z.object({ text: z.string() }).parse(await response.json())
+      const { text } = await upstreamJson(response, z.object({ text: z.string() }))
       if (text.includes(official)) {
         throw new Problem(502)
       }
@@ -274,7 +318,8 @@ export function gateway(
       '/v1/tools/tts',
       chars * 300,
       JSON.stringify({ ...request, format: 'pcm', filter_markdown: true }),
-      { 'Content-Type': 'application/json' }
+      { 'Content-Type': 'application/json' },
+      { basis: 'tts', characters: chars }
     )
     if (!response.headers.get('content-type')?.match(/^(audio\/|application\/octet-stream)/i)) {
       finish()

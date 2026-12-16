@@ -94,6 +94,7 @@ const sameSummary = (a: SessionSummary, b: SessionSummary) =>
 
 const sessionAccess = new Map<string, number>()
 const unsavedSessions = new Set<string>()
+const pendingRenames = new Map<string, { title: string }>()
 /** 保存失败时保留原件，重试成功后才释放。 */
 const pendingFiles = new Map<string, db.StoredFile[]>()
 export function pendingOriginal(id: string) {
@@ -111,7 +112,19 @@ const streamFlushes = new Map<string, () => void>()
 let accessSequence = 0
 let historyEpoch = 0
 let initTask: Promise<void> | undefined
-const sessionLoads = new Map<string, { promise: Promise<void> }>()
+const sessionLoads = new Map<string, { promise: Promise<void>; controller: AbortController }>()
+
+function cancelLoad(id: string) {
+  sessionLoads.get(id)?.controller.abort()
+  sessionLoads.delete(id)
+}
+function cancelOtherLoads(keep?: string) {
+  for (const id of sessionLoads.keys()) {
+    if (id !== keep) {
+      cancelLoad(id)
+    }
+  }
+}
 
 const touchSession = (id: string) => sessionAccess.set(id, ++accessSequence)
 
@@ -195,6 +208,7 @@ const persist = (sessionId: string) => {
         }
         if (getSession(sessionId) === session) {
           unsavedSessions.delete(sessionId)
+          pendingRenames.delete(sessionId)
           set((state) => ({
             sessionSaveErrors: Object.fromEntries(
               Object.entries(state.sessionSaveErrors).filter(([id]) => id !== sessionId)
@@ -222,8 +236,13 @@ const persist = (sessionId: string) => {
 
 export const retrySaveSessions = () => {
   if (!get().importingHistory) {
+    for (const [id, { title }] of pendingRenames) {
+      if (get().sessionSaveErrors[id] === 'failed' && !unsavedSessions.has(id)) {
+        persistTitle(id, title)
+      }
+    }
     for (const id of unsavedSessions) {
-      if (!getStreamController(id)) {
+      if (!getStreamController(id) && get().sessionSaveErrors[id] !== 'conflict') {
         persist(id)
       }
     }
@@ -287,7 +306,7 @@ export const initChat = (): Promise<void> => {
     try {
       const summaries = await db.loadSessionSummaries()
       if (epoch === historyEpoch) {
-        set({ ready: true, sessions: sortSessions(summaries) })
+        set({ ready: true, sessions: sortSessions(db.remember(summaries)) })
       }
     } catch (error) {
       if (epoch === historyEpoch) {
@@ -303,7 +322,7 @@ export const initChat = (): Promise<void> => {
   return initTask
 }
 
-/** 同一会话合并并发读取；切换只改变 activeId，旧请求不会把界面切回去。 */
+/** 同一会话合并并发读取。切换或替换历史时撤销旧读取。 */
 const ensureSessionLoaded = (id: string): Promise<void> => {
   if (getSession(id)) {
     return Promise.resolve()
@@ -314,11 +333,11 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
   }
   const epoch = historyEpoch
   set((state) => ({ sessionLoadErrors: { ...state.sessionLoadErrors, [id]: false } }))
-  const load = { promise: Promise.resolve() }
+  const load = { promise: Promise.resolve(), controller: new AbortController() }
   sessionLoads.set(id, load)
   load.promise = (async () => {
     try {
-      const stored = await db.loadSession(id)
+      const stored = await db.loadSession(id, { signal: load.controller.signal })
       if (epoch !== historyEpoch || sessionLoads.get(id) !== load) {
         return
       }
@@ -326,10 +345,12 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
       if (!summary) {
         return
       }
-      if (!stored) {
-        throw new Error(`Session ${id} is missing from cloud storage`)
+      db.setRevision(id, stored.revision)
+      const session = normalizeSession(stored.session)
+      const rename = pendingRenames.get(id)
+      if (rename) {
+        session.title = rename.title
       }
-      const session = normalizeSession(stored)
       touchSession(id)
       set((state) => ({
         sessionCache: { ...state.sessionCache, [id]: session },
@@ -388,7 +409,7 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
     await Promise.all(deletionTasks)
     historyEpoch += 1
     initTask = undefined
-    sessionLoads.clear()
+    cancelOtherLoads()
     await waitForIdle()
     await db.clearStaging()
     let summaries: SessionSummary[]
@@ -401,6 +422,7 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
     }
     sessionAccess.clear()
     unsavedSessions.clear()
+    pendingRenames.clear()
     pendingFiles.clear()
     clearAllDrafts()
     set({
@@ -428,6 +450,7 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
 
 export const newChat = () => {
   if (!get().importingHistory) {
+    cancelOtherLoads()
     set({ activeId: null })
     trimSessionCache()
   }
@@ -435,6 +458,7 @@ export const newChat = () => {
 
 export const selectSession = (id: string) => {
   if (!get().importingHistory && get().sessions.some((session) => session.id === id)) {
+    cancelOtherLoads(id)
     touchSession(id)
     set({ activeId: id })
     void ensureSessionLoaded(id)
@@ -442,32 +466,65 @@ export const selectSession = (id: string) => {
   }
 }
 
+// A title-only PATCH cannot replace a partial reply with an older browser copy.
+function persistTitle(id: string, title: string) {
+  const request = { title }
+  const epoch = historyEpoch
+  pendingRenames.set(id, request)
+  void db
+    .renameSession(id, title)
+    .then(() => {
+      if (pendingRenames.get(id) !== request) {
+        return
+      }
+      pendingRenames.delete(id)
+      if (!unsavedSessions.has(id)) {
+        set((state) => ({
+          sessionSaveErrors: Object.fromEntries(
+            Object.entries(state.sessionSaveErrors).filter(([key]) => key !== id)
+          ),
+        }))
+      }
+    })
+    .catch((error: unknown) => {
+      if (epoch !== historyEpoch || pendingRenames.get(id) !== request) {
+        return
+      }
+      if (error instanceof db.Conflict) {
+        // Never apply this title to a newer revision fetched from another tab.
+        pendingRenames.delete(id)
+      }
+      db.reportStorageError('rename session')(error)
+      set((state) => ({
+        sessionSaveErrors: {
+          ...state.sessionSaveErrors,
+          [id]: error instanceof db.Conflict ? ('conflict' as const) : ('failed' as const),
+        },
+      }))
+    })
+}
+
 export const renameSession = (id: string, title: string) => {
   if (get().importingHistory || deletingSessions.has(id)) {
     return
   }
   const controller = getStreamController(id)
-  if (controller) {
-    titleRequests.delete(controller)
-    renamedDuringGeneration.add(controller)
-  }
   if (getSession(id)) {
     updateSession(id, (session) => ({ ...session, title }))
-    if (!controller) {
-      persist(id)
-    }
   } else {
     set((state) => ({
       sessions: state.sessions.map((session) =>
         session.id === id ? { ...session, title } : session
       ),
     }))
-    void db.renameSession(id, title).catch((error: unknown) => {
-      db.reportStorageError('rename session')(error)
-      set((state) => ({
-        sessionSaveErrors: { ...state.sessionSaveErrors, [id]: 'conflict' as const },
-      }))
-    })
+  }
+  if (controller) {
+    titleRequests.delete(controller)
+    renamedDuringGeneration.add(controller)
+  } else if (unsavedSessions.has(id)) {
+    persist(id)
+  } else {
+    persistTitle(id, title)
   }
 }
 
@@ -487,6 +544,7 @@ const removeSessionData = async (id: string): Promise<boolean> => {
   }
   const epoch = historyEpoch
   deletingSessions.add(id)
+  cancelLoad(id)
   try {
     getStreamController(id)?.abort()
     // 等本会话的流收尾，避免删除之后又被收尾保存写回来。
@@ -498,7 +556,7 @@ const removeSessionData = async (id: string): Promise<boolean> => {
     if (epoch !== historyEpoch) {
       return true
     }
-    sessionLoads.delete(id)
+    pendingRenames.delete(id)
     sessionAccess.delete(id)
     unsavedSessions.delete(id)
     pendingFiles.delete(id)
@@ -522,6 +580,9 @@ const removeSessionData = async (id: string): Promise<boolean> => {
     return false
   } finally {
     deletingSessions.delete(id)
+    if (get().activeId === id && !getSession(id) && !get().importingHistory) {
+      void ensureSessionLoaded(id)
+    }
     // 删除失败时保留会话，并保存停止生成后的最新状态。
     if (getSession(id)) {
       if (get().importingHistory) {
@@ -566,6 +627,7 @@ export const sendMessage = (targetSessionId: string | null) => {
       rootMessageId: null,
     }
     sessionId = session.id
+    cancelOtherLoads()
     touchSession(session.id)
     set((state) => ({
       sessions: [toSessionSummary(session), ...state.sessions],
@@ -1084,8 +1146,13 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         Object.entries(state.streaming).filter(([id]) => id !== sessionId)
       ),
     }))
-    if (!serverStarted || manualTitle) {
+    if (!serverStarted) {
       persist(sessionId)
+    } else if (manualTitle && !deletingSessions.has(sessionId)) {
+      const current = getSession(sessionId)
+      if (current) {
+        persistTitle(sessionId, current.title)
+      }
     }
   }
 }

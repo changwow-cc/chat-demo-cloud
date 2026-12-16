@@ -181,8 +181,8 @@ export function authRoutes(app: FastifyInstance, db: DatabaseSync, origin: strin
   })
   app.post('/password', { bodyLimit: 2048 }, async (req, reply) => {
     const { uid, username, token } = identity(req)
-    throttle('user:' + username, 6)
     const body = z.object({ current: password, password }).parse(req.body)
+    throttle('password:' + username, 6)
     const stored = String(db.prepare('SELECT password FROM users WHERE id=?').get(uid)?.password)
     verifying++
     try {

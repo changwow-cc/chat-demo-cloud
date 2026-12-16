@@ -45,7 +45,7 @@ export function mockStream(text = 'A cloud reply', behavior = 'normal') {
   )
 }
 export type MockRequest = { url: string; init: RequestInit }
-export async function fixture(serve = false) {
+export async function fixture(serve = false, requestTimeoutMs?: number) {
   const appDB = new DatabaseSync(':memory:')
   const gatewayDB = new DatabaseSync(':memory:')
   const calls: MockRequest[] = []
@@ -79,6 +79,7 @@ export async function fixture(serve = false) {
     origin,
     gateway: gatewayUrl,
     key: privateKey,
+    requestTimeoutMs,
     staticRoot: serve ? resolve('dist') : undefined,
   })
   const address = await app.listen({ host: '127.0.0.1', port: serve ? 17450 : 0 })

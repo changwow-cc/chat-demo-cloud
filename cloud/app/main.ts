@@ -7,5 +7,6 @@ const app = application(openDatabase('chat'), {
   gateway: process.env.GATEWAY_BASE_URL || 'http://127.0.0.1:3001',
   key: secret('GATEWAY_KEY'),
   staticRoot: resolve('dist'),
+  trustedProxy: process.env.TRUSTED_PROXY_IP,
 })
 await app.listen({ host: process.env.HOST || '127.0.0.1', port: Number(process.env.PORT || 3000) })

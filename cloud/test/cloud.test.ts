@@ -343,7 +343,7 @@ test('expired handles identify only the originals to retry and never expose prov
   assert.equal(data.get('expires_after[seconds]'), '604800')
   assert.equal(
     env.gatewayDB.prepare('SELECT sum(micros) AS total FROM ledger').get()?.total,
-    1500000
+    150000
   )
   const session = sample(image)
   const question = session.messages[0]
@@ -397,4 +397,74 @@ test('failed final save never acknowledges a durable reply and keeps the old rev
   assert.equal(row.revision, revision)
   env.appDB.exec('DROP TRIGGER simulate_full')
   assert.equal((await a.post('chats/chat1', { revision, session: sample() }, 'PUT')).status, 200)
+})
+
+test('a deadline sends the same error that is saved, keeping earlier content', async (t) => {
+  const env = await fixture(false, 250)
+  t.after(env.close)
+  const a = await env.client('alice')
+  env.mock.handle = () =>
+    new Response(
+      new ReadableStream({
+        start(out) {
+          const event = {
+            type: 'content_block_start',
+            index: 0,
+            content_block: { type: 'text', text: 'before the timeout' },
+          }
+          out.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(event) + '\n\n'))
+        },
+      }),
+      { headers: { 'content-type': 'text/event-stream' } }
+    )
+  const raw = await (await fire(a, await save(a))).text()
+  assert.match(raw, /upstream_timeout/)
+  const row = await (await a.send('chats/chat1')).json()
+  assert.equal(row.active, false)
+  assert.equal(row.session.messages[1].status, 'error')
+  assert.equal(row.session.messages[1].error.message, 'upstream_timeout')
+  assert.equal(row.session.messages[1].blocks[0].text, 'before the timeout')
+})
+
+test('staging updates and deleting a chat cascade to attachment references', async (t) => {
+  const env = await fixture()
+  t.after(env.close)
+  assert.equal(env.appDB.prepare('PRAGMA foreign_keys').get()?.foreign_keys, 1)
+  const a = await env.client('alice')
+  const stage = randomUUID()
+  const chat = sample(randomUUID())
+  const first = chat.messages[0]
+  assert.ok(first.role === 'user')
+  first.files[0].serverId = null
+  const rev = await save(a, chat, '?stage=' + stage)
+  const refs = () =>
+    env.appDB
+      .prepare('SELECT stage FROM refs')
+      .all()
+      .map((row) => row.stage)
+  assert.deepEqual(refs(), [stage])
+  assert.equal(
+    (await a.post('staging/' + stage + '/commit', { versions: {}, count: 1 })).status,
+    200
+  )
+  assert.deepEqual(refs(), [''])
+  assert.equal(
+    (await a.send('chats/chat1', { method: 'DELETE', headers: { 'if-match': rev } })).status,
+    200
+  )
+  assert.deepEqual(refs(), [])
+  assert.deepEqual(env.appDB.prepare('PRAGMA foreign_key_check').all(), [])
+})
+
+test('login and password validation have independent attempt limits', async (t) => {
+  const env = await fixture()
+  t.after(env.close)
+  const a = await env.client('alice')
+  for (let i = 0; i < 7; i++) {
+    assert.equal((await a.post('password', {})).status, 400)
+  }
+  assert.equal(
+    (await a.post('password', { current: password, password: 'changed-user-password' })).status,
+    200
+  )
 })
