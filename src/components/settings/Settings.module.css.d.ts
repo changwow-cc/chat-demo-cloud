@@ -24,14 +24,7 @@ declare const styles: {
   readonly "themeOptionSelected": string;
   readonly "description": string;
   readonly "error": string;
-  readonly "apiKey": string;
-  readonly "apiKeySaved": string;
-  readonly "apiKeyInput": string;
-  readonly "apiKeyMask": string;
-  readonly "divider": string;
-  readonly "confirm": string;
   readonly "cellButton": string;
-  readonly "mobileConfirm": string;
   readonly "importConfirm": string;
   readonly "importConfirmText": string;
   readonly "deleteConfirm": string;

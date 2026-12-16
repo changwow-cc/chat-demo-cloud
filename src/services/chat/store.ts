@@ -2,8 +2,8 @@ import { create } from 'zustand'
 import { getAbortReason, throwIfAborted } from '../../utils/abort.js'
 import { createId } from '../../utils/id.js'
 import { ApiError, streamMessage } from '../api/client.js'
-import type { ChatModel, CreateMessageRequest } from '../api/types.js'
-import { extractFileIds, getFileErrorCode, isRetryableApiError } from '../api/errors.js'
+import type { ChatModel } from '../api/types.js'
+import { isRetryableApiError } from '../api/errors.js'
 import {
   cancelUpload,
   checkImageFileIds,
@@ -22,13 +22,7 @@ import {
   prepareDraftMessage,
 } from './drafts.js'
 import { createLatestReminder } from './latestReminder.js'
-import {
-  applyEvent,
-  canContinueReply,
-  getContextRounds,
-  settleReply,
-  toRequestMessages,
-} from './reply.js'
+import { applyEvent, canContinueReply, getContextRounds, settleReply } from './reply.js'
 import {
   toSessionSummary,
   type AssistantMessage,
@@ -41,29 +35,15 @@ import {
 
 /** deepseek-flash 同时支持深度思考与图片输入 */
 const MODEL: ChatModel = 'deepseek-flash'
-/** 所有生成请求统一携带的助手身份说明 */
-const SYSTEM_PROMPT = '该助手为DeepSeek，由深度求索公司创造。'
 /** 保留最近打开的详情；当前会话、生成中及尚未成功保存的会话不淘汰。 */
 const SESSION_CACHE_LIMIT = 5
-/** 安全审核固定开启，所有请求都走扩展模式 */
-const SAFETY_CHECK = { level: 'high' } as const
 /** 服务端判定 file_id 失效后，重新补传并重发的最多次数（不含首次请求） */
 const FILE_RETRY_LIMIT = 2
 /** 退避基数，第 n 次重试等待 2^n 倍；连续失败达到上限就放弃，把原始报错展示出来 */
 const FILE_RETRY_BASE_DELAY = 1000
 
-/** 阅读链接始终开启，智能搜索开关控制是否另行声明搜索工具（含边想边搜）。 */
-const serverTools = (search: boolean): CreateMessageRequest['tools'] => {
-  const tools: CreateMessageRequest['tools'] = [
-    { type: 'deepseek_read_url', name: 'deepseek_read_url' },
-  ]
-  if (search) {
-    tools.push({ type: 'deepseek_web_search', name: 'deepseek_web_search' })
-  }
-  return tools
-}
-
 /** 允许自动补标题的请求；手动重命名后取消本轮标题写入，包含主动清空标题的情况。 */
+const renamedDuringGeneration = new Set<AbortController>()
 const titleRequests = new Set<AbortController>()
 
 type ChatState = {
@@ -75,7 +55,7 @@ type ChatState = {
   sessions: SessionSummary[]
   sessionCache: Record<string, Session>
   sessionLoadErrors: Record<string, boolean>
-  sessionSaveErrors: Record<string, boolean>
+  sessionSaveErrors: Record<string, 'conflict' | 'failed'>
   /** null 表示新对话（欢迎页） */
   activeId: string | null
   /** 正在生成回复的会话 */
@@ -116,6 +96,15 @@ const sessionAccess = new Map<string, number>()
 const unsavedSessions = new Set<string>()
 /** 保存失败时保留原件，重试成功后才释放。 */
 const pendingFiles = new Map<string, db.StoredFile[]>()
+export function pendingOriginal(id: string) {
+  for (const files of pendingFiles.values()) {
+    const file = files.find((entry) => entry.id === id)
+    if (file) {
+      return file.blob
+    }
+  }
+  return undefined
+}
 const deletingSessions = new Set<string>()
 const deletionTasks = new Set<Promise<boolean>>()
 const streamFlushes = new Map<string, () => void>()
@@ -191,11 +180,11 @@ const persist = (sessionId: string) => {
   if (session) {
     unsavedSessions.add(sessionId)
     if (deletingSessions.has(sessionId)) {
-      return
+      return undefined
     }
     const epoch = historyEpoch
     const files = pendingFiles.get(sessionId)
-    void db
+    return db
       .saveSession(session, files)
       .then(() => {
         if (epoch !== historyEpoch || !getSession(sessionId)) {
@@ -213,21 +202,31 @@ const persist = (sessionId: string) => {
           }))
           trimSessionCache()
         }
+        return true
       })
       .catch((error: unknown) => {
         db.reportStorageError('save session')(error)
         if (epoch === historyEpoch && getSession(sessionId)) {
           set((state) => ({
-            sessionSaveErrors: { ...state.sessionSaveErrors, [sessionId]: true },
+            sessionSaveErrors: {
+              ...state.sessionSaveErrors,
+              [sessionId]:
+                error instanceof db.Conflict ? ('conflict' as const) : ('failed' as const),
+            },
           }))
         }
       })
   }
+  return undefined
 }
 
 export const retrySaveSessions = () => {
   if (!get().importingHistory) {
-    unsavedSessions.forEach(persist)
+    for (const id of unsavedSessions) {
+      if (!getStreamController(id)) {
+        persist(id)
+      }
+    }
   }
 }
 
@@ -237,9 +236,8 @@ export const bindChatPersistence = () => {
     if (get().importingHistory) {
       return
     }
-    for (const [id, flush] of streamFlushes) {
+    for (const flush of streamFlushes.values()) {
       flush()
-      persist(id)
     }
     for (const id of unsavedSessions) {
       if (!streamFlushes.has(id)) {
@@ -276,25 +274,6 @@ const createReply = (): AssistantMessage => {
   }
 }
 
-/** 仍在生成中的回复（页面关闭或导出时未结束）按「已停止」处理 */
-const settleInterrupted = (session: Session): Session => {
-  if (
-    !session.messages.some(
-      (m) => m.role === 'assistant' && (m.status === 'pending' || m.status === 'streaming')
-    )
-  ) {
-    return session
-  }
-  return {
-    ...session,
-    messages: session.messages.map((m) =>
-      m.role === 'assistant' && (m.status === 'pending' || m.status === 'streaming')
-        ? settleReply(m, 'stopped', session.updatedAt)
-        : m
-    ),
-  }
-}
-
 export const initChat = (): Promise<void> => {
   if (get().ready) {
     return Promise.resolve()
@@ -313,7 +292,7 @@ export const initChat = (): Promise<void> => {
     } catch (error) {
       if (epoch === historyEpoch) {
         set({ initError: true })
-        db.reportStorageError('read local sessions')(error)
+        db.reportStorageError('read cloud sessions')(error)
       }
     } finally {
       if (epoch === historyEpoch) {
@@ -348,16 +327,16 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
         return
       }
       if (!stored) {
-        throw new Error(`Session ${id} is missing from local storage`)
+        throw new Error(`Session ${id} is missing from cloud storage`)
       }
-      const settled = settleInterrupted(normalizeSession(stored))
-      // 读取期间可能已在列表重命名，保留最新元数据，不能让旧读取覆盖它。
-      const session = sameSummary(settled, summary) ? settled : { ...settled, ...summary }
+      const session = normalizeSession(stored)
       touchSession(id)
-      set((state) => ({ sessionCache: { ...state.sessionCache, [id]: session } }))
-      if (session !== stored) {
-        persist(id)
-      }
+      set((state) => ({
+        sessionCache: { ...state.sessionCache, [id]: session },
+        sessions: sortSessions(
+          state.sessions.map((s) => (s.id === id ? toSessionSummary(session) : s))
+        ),
+      }))
       trimSessionCache()
     } catch (error) {
       if (epoch === historyEpoch && sessionLoads.get(id) === load) {
@@ -470,22 +449,30 @@ export const renameSession = (id: string, title: string) => {
   const controller = getStreamController(id)
   if (controller) {
     titleRequests.delete(controller)
+    renamedDuringGeneration.add(controller)
   }
   if (getSession(id)) {
     updateSession(id, (session) => ({ ...session, title }))
-    persist(id)
+    if (!controller) {
+      persist(id)
+    }
   } else {
     set((state) => ({
       sessions: state.sessions.map((session) =>
         session.id === id ? { ...session, title } : session
       ),
     }))
-    void db.renameSession(id, title).catch(db.reportStorageError('rename session'))
+    void db.renameSession(id, title).catch((error: unknown) => {
+      db.reportStorageError('rename session')(error)
+      set((state) => ({
+        sessionSaveErrors: { ...state.sessionSaveErrors, [id]: 'conflict' as const },
+      }))
+    })
   }
 }
 
 /**
- * 删除会话；本地原件仅在没有其他会话引用时清理。远端文件不删：导入、编辑、重新生成都会复用同一个附件，
+ * 删除会话；云端原件仅在没有其他会话引用时清理。远端文件不删：导入、编辑、重新生成都会复用同一个附件，
  * 同一服务端文件可能被多个会话引用，不维护引用计数。
  */
 export const removeSession = (id: string): Promise<boolean> => {
@@ -618,7 +605,6 @@ export const sendMessage = (targetSessionId: string | null) => {
       ...files.map(({ id, blob }) => ({ id, blob })),
     ])
   }
-  persist(sessionId)
   clearSentDraft(targetSessionId)
   void streamReply(sessionId, reply, { history, question })
   return true
@@ -646,7 +632,6 @@ export const regenerateReply = (sessionId: string, messageId?: string) => {
     ...appendBranch(s, question.id, [reply]),
     updatedAt: Date.now(),
   }))
-  persist(sessionId)
   void streamReply(sessionId, reply, { history, question })
 }
 
@@ -678,7 +663,6 @@ export const editMessage = (sessionId: string, messageId: string, content: strin
     ...appendBranch(s, path[index - 1]?.id ?? null, [question, reply]),
     updatedAt: Date.now(),
   }))
-  persist(sessionId)
   void streamReply(sessionId, reply, { history: path.slice(0, index), question })
   return true
 }
@@ -728,7 +712,6 @@ export const continueReply = (sessionId: string, messageId: string) => {
   }
   updateReply(sessionId, reply)
   updateSession(sessionId, (s) => ({ ...s, updatedAt: Date.now() }))
-  persist(sessionId)
   void streamReply(sessionId, reply, { history: path.slice(0, -2), question, prefix: previous })
 }
 
@@ -754,7 +737,6 @@ export const retryUpload = (sessionId: string, messageId: string) => {
   }
   const reply: AssistantMessage = { ...previous, status: 'pending', error: undefined }
   updateReply(sessionId, reply)
-  persist(sessionId)
   void streamReply(sessionId, reply, { history: path.slice(0, index - 1), question })
 }
 
@@ -762,7 +744,7 @@ type Request = { history: Message[]; question: UserMessage; prefix?: AssistantMe
 
 /**
  * 将 serverId 写回所有引用同一附件的消息。传入 null 会清除超限旧图的 ID，触发补传。
- * 尺寸标记随有效 ID 保存，因为本地保留的是原图，刷新后可以直接复用已检查的上传副本。
+ * 尺寸标记随有效 ID 保存，因为云端保留的是原图，刷新后可以直接复用已检查的上传副本。
  */
 const saveServerIds = (sessionId: string, serverIds: ReadonlyMap<string, string | null>) => {
   if (serverIds.size === 0) {
@@ -784,14 +766,13 @@ const saveServerIds = (sessionId: string, serverIds: ReadonlyMap<string, string 
         : message
     ),
   }))
-  persist(sessionId)
 }
 
 /**
- * 附件的服务端 id：已有直接用；正在上传的等待同一任务；否则读取本地原件补传。
- * 本地也没有原件（导入的文档附件只有元数据）时返回 null，该附件只展示、不进入请求。
+ * 附件的服务端 id：已有直接用；正在上传的等待同一任务；否则读取云端原件补传。
+ * 云端也没有原件（导入的文档附件只有元数据）时返回 null，该附件只展示、不进入请求。
  */
-const ensureServerId = async (apiKey: string, file: FileAttachment): Promise<string | null> => {
+const ensureServerId = async (file: FileAttachment): Promise<string | null> => {
   if (file.serverId) {
     return file.serverId
   }
@@ -803,7 +784,7 @@ const ensureServerId = async (apiKey: string, file: FileAttachment): Promise<str
   if (!blob) {
     return null
   }
-  return uploadAttachment(apiKey, file.id, blob, file.name, file.isImage)
+  return uploadAttachment(file.id, blob, file.name, file.isImage)
 }
 
 /** 用会话里的最新消息替换请求快照：重传前会重置附件的 serverId，快照必须跟着更新 */
@@ -833,7 +814,6 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   // 服务端判定 file_id 失效时会清掉会话里的 serverId，先用最新消息替换请求快照，
   // 否则快照里仍是旧 id，补传会直接复用它。
   request = refreshRequest(sessionId, request)
-  const apiKey = useSettings.getState().apiKey ?? ''
   const serverIds = new Map<string, string>()
   // 停止生成立即生效；上传本身不取消（输入框与其他消息可能共用同一任务），完成后照常写回 serverId
   const aborted = new Promise<never>((_, reject) => {
@@ -851,7 +831,7 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   }
   const uploads = Promise.allSettled(
     request.question.files.map(async (file) => {
-      const serverId = await ensureServerId(apiKey, file)
+      const serverId = await ensureServerId(file)
       if (serverId && serverId !== file.serverId) {
         serverIds.set(file.id, serverId)
       }
@@ -879,7 +859,7 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   for (const file of pending.values()) {
     throwIfAborted(signal)
     try {
-      const serverId = await Promise.race([ensureServerId(apiKey, file), aborted])
+      const serverId = await Promise.race([ensureServerId(file), aborted])
       if (serverId) {
         serverIds.set(file.id, serverId)
         saveServerIds(sessionId, new Map([[file.id, serverId]]))
@@ -919,14 +899,14 @@ const collectServerFileIds = (request: Request): Set<string> => {
 
 /**
  * 服务端判定 file_id 失效时，清掉对应附件的 serverId 并丢弃旧的上传任务，
- * 下一次补齐会重新读取本地原件上传。报错里点名了 file_id 就只重置这些，
+ * 下一次补齐会重新读取云端原件上传。网关返回失效句柄时只重置对应附件，
  * 没点名（如 invalid file_id）则重置本次请求用到的全部附件。
  */
 const reuploadInvalidatedFiles = (sessionId: string, request: Request, error: unknown): boolean => {
-  if (!(error instanceof ApiError) || !getFileErrorCode(error)) {
+  if (!(error instanceof ApiError) || error.status !== 400 || error.message !== 'invalid_file') {
     return false
   }
-  const mentioned = extractFileIds(error.message)
+  const mentioned = error.invalidFiles ?? []
   // 重试时原始快照里还是上一轮已被清掉的 serverId，先换成会话里的最新消息
   const targets =
     mentioned.length > 0
@@ -958,7 +938,6 @@ const reuploadInvalidatedFiles = (sessionId: string, request: Request, error: un
   updateSession(sessionId, (current) => ({ ...current, messages }))
   // 上传任务里可能还留着同一个失效的 serverId，清掉后 ensureServerId 才会重新上传
   localIds.forEach(cancelUpload)
-  persist(sessionId)
   return true
 }
 
@@ -990,6 +969,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
     titleRequests.add(controller)
   }
   set((state) => ({ streaming: { ...state.streaming, [sessionId]: controller } }))
+  let serverStarted = false
   let reply = initial
   let frame = 0
   const flush = () => {
@@ -1013,27 +993,13 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           : createLatestReminder(useSettings.getState())
         reply = { ...reply, latestReminder }
         updateReply(sessionId, reply)
-        persist(sessionId)
-        const messages = toRequestMessages(
-          prepared.history,
-          prepared.question,
-          prepared.prefix,
-          initial.thinking ?? false,
-          latestReminder
-        )
-        const events = streamMessage(
-          useSettings.getState().apiKey ?? '',
-          {
-            model: initial.model ?? MODEL,
-            system: SYSTEM_PROMPT,
-            messages,
-            thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
-            safety_check: SAFETY_CHECK,
-            tools: serverTools(initial.search ?? false),
-            ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
-          },
-          controller.signal
-        )
+        if (!(await persist(sessionId))) {
+          throw new ApiError('http', { key: 'sessionSaveFailed' })
+        }
+        throwIfAborted(controller.signal)
+        const events = streamMessage(sessionId, initial.id, controller.signal, () => {
+          serverStarted = true
+        })
         const blockIndexes = new Map<number, number>()
         for await (const event of events) {
           receivedContent ||= event.type === 'content_block_start'
@@ -1089,6 +1055,9 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           // 已收到 message_delta 的结束原因，只是缺了结尾的 message_stop
           reply = settleReply(reply, 'done', Date.now())
         } else if (error instanceof ApiError) {
+          if (error.localMessage?.key === 'sessionSaveFailed') {
+            serverStarted = false
+          }
           reply = settleReply(reply, 'error', Date.now(), {
             kind: error.kind,
             message: error.message,
@@ -1105,6 +1074,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       }
     }
   } finally {
+    const manualTitle = renamedDuringGeneration.delete(controller)
     titleRequests.delete(controller)
     streamFlushes.delete(sessionId)
     cancelAnimationFrame(frame)
@@ -1114,6 +1084,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         Object.entries(state.streaming).filter(([id]) => id !== sessionId)
       ),
     }))
-    persist(sessionId)
+    if (!serverStarted || manualTitle) {
+      persist(sessionId)
+    }
   }
 }

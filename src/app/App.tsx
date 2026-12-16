@@ -14,11 +14,8 @@ import { closeSearchPanel } from '../components/search/searchPanelState.js'
 import { SessionView } from '../components/session/SessionView.js'
 import { MobileHeader } from '../components/session/MobileHeader.js'
 import { Welcome } from '../components/session/Welcome.js'
-import { ensureApiKey } from '../components/settings/settingsDialogState.js'
 import { SettingsDialog } from '../components/settings/SettingsDialog.js'
 import { Toast } from '../components/base/Toast.js'
-import { showToast } from '../components/base/toastState.js'
-import { onUploadNotice } from '../services/attachments.js'
 import { Button } from '../components/base/Button.js'
 import { stopReadAloud } from '../services/speech/readAloud.js'
 import { CollapsedSider } from '../components/sider/CollapsedSider.js'
@@ -34,7 +31,10 @@ export const App = () => {
   const siderCollapsed = useSettings((state) => state.siderCollapsed) && !isMobile
   const ready = useChatStore((state) => state.ready)
   const initError = useChatStore((state) => state.initError)
-  const saveError = useChatStore((state) => Object.values(state.sessionSaveErrors).some(Boolean))
+  const saveError = useChatStore((state) => Object.keys(state.sessionSaveErrors).length > 0)
+  const conflict = useChatStore((state) =>
+    Object.values(state.sessionSaveErrors).includes('conflict')
+  )
   const importingHistory = useChatStore((state) => state.importingHistory)
   const session = useChatStore((state) =>
     state.activeId !== null && Object.hasOwn(state.sessionCache, state.activeId)
@@ -56,8 +56,6 @@ export const App = () => {
     document.documentElement.lang = locale
   }, [locale])
 
-  // 文件数、存储空间达到上限时，附件上只显示「上传失败」，原因用 toast 说明
-  useEffect(() => onUploadNotice(showToast), [])
   useEffect(bindChatPersistence, [])
 
   // 搜索结果面板只属于当前会话
@@ -69,8 +67,6 @@ export const App = () => {
 
   useEffect(() => {
     void initChat()
-    // 首次打开先在设置里输入 API Key
-    ensureApiKey()
   }, [])
 
   return (
@@ -80,14 +76,14 @@ export const App = () => {
         <main className={styles.main}>
           {saveError ? (
             <div className={styles.saveError} role="alert">
-              <span>{t('sessionSaveFailed')}</span>
+              <span>{t(conflict ? 'cloudConflict' : 'sessionSaveFailed')}</span>
               <Button
                 variant="outlined"
                 size="s"
                 disabled={importingHistory}
-                onClick={retrySaveSessions}
+                onClick={conflict ? () => window.location.reload() : retrySaveSessions}
               >
-                {t('retry')}
+                {t(conflict ? 'reloadChat' : 'retry')}
               </Button>
             </div>
           ) : null}

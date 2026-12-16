@@ -26,7 +26,7 @@ export const exportHistory = (): Promise<{ name: string; blob: Blob }> =>
       for (const summary of sessions) {
         const session = Object.hasOwn(sessionCache, summary.id)
           ? sessionCache[summary.id]
-          : await db.loadSession(summary.id)
+          : await db.loadSession(summary.id, true)
         if (!session) {
           throw new Error(`History session disappeared during export: ${summary.id}`)
         }
@@ -51,7 +51,7 @@ export const importHistory = (file: File, onProgress?: ImportProgressCallback): 
     return replaceHistory(() => importArchive(file, onProgress))
   })
 
-/** 确认删除后调用：以空历史原子替换全部本地会话与附件，保留 API Key 和其他设置。 */
+/** 确认删除后调用：以空历史原子替换全部云端会话与附件，保留偏好设置。 */
 export const clearHistory = (): Promise<void> =>
   enqueueBackup(async () => {
     await replaceHistory(async () => {})

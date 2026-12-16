@@ -1,0 +1,10 @@
+**
+!package.json
+!pnpm-lock.yaml
+!tsconfig*.json
+!rspack.config.ts
+!LICENSE
+!src/
+!src/**
+!cloud/
+!cloud/**

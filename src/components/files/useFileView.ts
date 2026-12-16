@@ -16,10 +16,10 @@ const createViewUrl = (original: Blob, type: string) => {
   })
 }
 
-/** 草稿传 File，已发送的附件传 IndexedDB 原件 ID。 */
-export const useFileView = (source: File | string, name: string) => {
+/** 草稿传 File，已发送的附件传云端原件 ID。 */
+export const useFileView = (source: Blob | string, name: string) => {
   const type = getFileViewType(name)
-  const [state, setState] = useState<{ source: File | string; type: string; url: string | null }>()
+  const [state, setState] = useState<{ source: Blob | string; type: string; url: string | null }>()
   useEffect(() => {
     let active = true
     const original = typeof source === 'string' ? loadFile(source) : Promise.resolve(source)

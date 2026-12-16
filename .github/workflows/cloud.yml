@@ -1,0 +1,68 @@
+name: Check cloud services
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check types
+        run: pnpm type
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Integration tests with a simulated provider
+        run: pnpm test
+
+      - name: Build browser bundle and check credential boundaries
+        run: |
+          pnpm build
+          if grep -rEl 'x-api-key|api\.deepseek\.com|chat-demo:api-key|GATEWAY_KEY|DEEPSEEK_API_KEY' dist; then
+            echo 'Unexpected provider or secret reference in browser bundle'
+            exit 1
+          fi
+
+      - name: Smoke test both containers with disposable credentials
+        env:
+          APP_ORIGIN: http://localhost:3000
+        run: |
+          openssl rand -hex 32 | bash deploy/keys.sh
+          docker compose config --quiet
+          docker compose up -d --build
+          curl --fail --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:3000/ > /dev/null
+          docker compose exec -T app node build/cloud/app/user.js create smoke > /dev/null
+          docker compose exec -T app sh -ec 'test ! -f /run/secrets/official_key && test ! -S /var/run/docker.sock'
+          docker compose exec -T gateway sh -ec 'test ! -f /run/secrets/gateway_key'
+          docker compose exec -T gateway node build/cloud/gateway/status.js
+          bash deploy/backup.sh
+          docker compose down

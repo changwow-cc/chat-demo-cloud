@@ -264,90 +264,6 @@
   color: var(--dsw-alias-state-error-primary);
 }
 
-.apiKey {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-bottom: 4px;
-}
-
-.apiKeySaved,
-.apiKeyInput {
-  display: flex;
-  align-items: center;
-  box-sizing: border-box;
-  height: var(--ds-control-height-xl);
-  font-size: 14px;
-  line-height: 24px;
-}
-
-.apiKeySaved {
-  justify-content: space-between;
-  padding: 0 10px 0 16px;
-  border-radius: 28px;
-  background-color: var(--dsw-specific-login-input);
-}
-
-.apiKeyMask {
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  color: var(--dsw-alias-label-caption);
-  user-select: none;
-}
-
-.apiKeyInput {
-  gap: 12px;
-  padding: 0 14px;
-  border-radius: 22px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  transition: border-color var(--ds-transition-duration) var(--ds-ease-in-out);
-
-  &:focus-within {
-    border-color: var(--dsw-alias-brand-primary);
-  }
-
-  input {
-    flex: 1;
-    min-width: 0;
-    height: 100%;
-    padding: 0;
-    border: none;
-    outline: none;
-    background: transparent;
-    color: var(--dsw-alias-label-primary);
-    font: inherit;
-    caret-color: var(--dsw-alias-brand-text);
-
-    &::placeholder {
-      color: var(--dsw-alias-label-caption);
-    }
-  }
-}
-
-.divider {
-  flex-shrink: 0;
-  width: 1px;
-  height: 20px;
-  background-color: var(--dsw-alias-border-l2);
-}
-
-.confirm {
-  flex-shrink: 0;
-  padding: 0;
-  border: none;
-  background: none;
-  color: var(--dsw-alias-brand-text);
-  font: inherit;
-  line-height: 22px;
-  cursor: pointer;
-
-  &:disabled {
-    color: var(--dsw-alias-label-caption);
-    cursor: default;
-  }
-}
-
 @media not all and (min-width: 768px) {
   .dialog {
     align-self: flex-end;
@@ -421,49 +337,8 @@
     flex: 1 1 auto;
   }
 
-  .apiKey {
-    padding-bottom: 0;
-  }
-
-  .apiKeySaved,
-  .apiKeyInput {
-    height: 52px;
-    padding: 0 12px 0 16px;
-    border: none;
-    border-radius: 40px;
-    background-color: var(--dsw-specific-login-input);
-    font-size: 16px;
-  }
-
-  .apiKeySaved svg {
-    width: 20px;
-    height: 20px;
-  }
-
   .cellButton svg {
     display: none;
-  }
-}
-
-.mobileConfirm {
-  display: block;
-  flex-shrink: 0;
-  width: calc(100% - 16px);
-  height: 52px;
-  margin: 16px 8px 0;
-  border: none;
-  border-radius: 100px;
-  background-color: var(--dsw-alias-button-primary-fill);
-  color: var(--dsw-static-neutral-bluish-00);
-  font: inherit;
-  font-size: 17px;
-  line-height: 24px;
-  font-weight: 500;
-  cursor: pointer;
-
-  &:disabled {
-    opacity: 0.45;
-    cursor: default;
   }
 }
 

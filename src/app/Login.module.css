@@ -1,0 +1,113 @@
+.screen {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  height: 100vh;
+  height: 100dvh;
+  overflow: auto;
+  padding: 24px 16px;
+  background:
+    radial-gradient(
+      ellipse at 50% 25%,
+      color-mix(in srgb, var(--dsw-alias-brand-primary) 8%, transparent),
+      transparent 72%
+    ),
+    var(--dsw-alias-bg-base);
+}
+
+.card {
+  box-sizing: border-box;
+  width: min(100%, 396px);
+  padding: 38px 36px 36px;
+  border-radius: 24px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-base);
+  box-shadow: 0 12px 50px -15px rgb(20 35 77 / 13%);
+
+  h1 {
+    text-align: center;
+    font-size: 24px;
+    margin: 20px 0 8px;
+    font-weight: 600;
+    letter-spacing: -0.5px;
+  }
+  p {
+    color: var(--dsw-alias-label-tertiary);
+    text-align: center;
+    margin: 0 0 28px;
+  }
+  small {
+    display: block;
+    margin-top: 18px;
+    color: var(--dsw-alias-label-secondary);
+    font-size: 13px;
+    line-height: 1.6;
+  }
+  button {
+    margin-top: 24px;
+    height: 46px;
+    font-size: 16px;
+  }
+}
+.logo {
+  display: block;
+  width: 54px;
+  margin: auto;
+  color: var(--dsw-alias-brand-primary);
+}
+.card label,
+.account label {
+  display: grid;
+  gap: 8px;
+  margin-top: 18px;
+  font-weight: 500;
+  font-size: 14px;
+  input {
+    min-width: 0;
+    box-sizing: border-box;
+    width: 100%;
+    border: 1px solid var(--dsw-alias-border-l2);
+    border-radius: 12px;
+    padding: 0 14px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 16px;
+    height: 46px;
+    &:focus {
+      outline: 2px solid var(--dsw-alias-brand-primary);
+      outline-offset: 1px;
+    }
+  }
+}
+.error {
+  margin-top: 12px;
+  font-size: 14px;
+  color: var(--dsw-alias-state-error-primary);
+}
+.account {
+  padding: 8px 0 14px;
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  strong,
+  span {
+    flex: 1;
+    min-width: 80px;
+  }
+  span {
+    font-size: 13px;
+    color: var(--dsw-alias-label-tertiary);
+  }
+}
+.account form .row {
+  margin: 14px 0;
+}
+@media (max-width: 480px) {
+  .card {
+    padding: 28px 22px;
+  }
+}

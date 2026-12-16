@@ -1,9 +1,9 @@
 import { create } from 'zustand'
-import type { LinkedMessage, TranslationMessage } from '../i18n/index.js'
+import type { TranslationMessage } from '../i18n/index.js'
 import { getAbortReason, throwIfAborted } from '../utils/abort.js'
 import { isUploadImageOversized } from '../utils/resizeUploadImage.js'
 import { uploadFile } from './api/client.js'
-import { classifyApiError, getUploadErrorInfo, isRetryableApiError } from './api/errors.js'
+import { classifyApiError, isRetryableApiError } from './api/errors.js'
 import type { FilePurpose } from './api/types.js'
 import { loadFile } from './chat/db.js'
 import type { FileAttachment } from './chat/types.js'
@@ -13,11 +13,9 @@ import { ACCEPT_FILE_EXTS } from './uploadExts.js'
 export const ACCEPTED_EXTS = ACCEPT_FILE_EXTS
 /** 选择文件对话框的过滤条件 */
 export const ACCEPT = ACCEPTED_EXTS.map((ext) => `.${ext}`).join(',')
-/** 单文件大小上限与 Files API 一致 */
-export const MAX_SIZE_MB = 64
-/** 按 user_data 上传的文件（纯文本、代码、表格、电子书）原文件上限更小 */
-export const MAX_USER_DATA_SIZE_MB = 32
-export const MAX_COUNT = 50
+// 控制单机部署的内存峰值，和后端上传限制保持一致。
+export const MAX_SIZE_MB = 16
+export const MAX_COUNT = 10
 /** 同时上传的文件数 */
 const MAX_CONCURRENT = 3
 
@@ -32,7 +30,7 @@ export const isAcceptedExt = (name: string) => ACCEPTED_EXTS.includes(getFileExt
 /** 需要服务端做版面解析的文档；其余非图片文件（纯文本、代码、表格、电子书）无需解析 */
 const LAYOUT_RECOGNITION_EXTS = new Set(['pdf', 'doc', 'docx', 'ppt', 'pptx'])
 
-/** 上传时的 purpose：图片不传，PDF 与 Word、PPT 做版面解析，其余按 user_data 上传 */
+/** 上传时的 purpose：图片由网关按 user_data 发送，PDF 与 Word、PPT 做版面解析，其余按 user_data 上传 */
 export const getUploadPurpose = (name: string, isImage: boolean): FilePurpose | null => {
   if (isImage) {
     return null
@@ -40,20 +38,14 @@ export const getUploadPurpose = (name: string, isImage: boolean): FilePurpose | 
   return LAYOUT_RECOGNITION_EXTS.has(getFileExt(name)) ? 'rich_layout_recognition' : 'user_data'
 }
 
-/** 文件允许的最大体积（MB），按上传时的 purpose 区分 */
-const getMaxSizeMB = (file: File) =>
-  getUploadPurpose(file.name, isImage(resolveMimeType(file))) === 'user_data'
-    ? MAX_USER_DATA_SIZE_MB
-    : MAX_SIZE_MB
-
 /** 添加前校验：格式 → 大小 → 数量，任一不满足即整批不添加 */
 export const validateFiles = (files: File[], currentCount: number): TranslationMessage | null => {
   if (files.some((file) => !isAcceptedExt(file.name))) {
     return { key: 'uploadUnsupportedFormat' }
   }
-  const oversized = files.find((file) => file.size > getMaxSizeMB(file) * 1024 * 1024)
+  const oversized = files.find((file) => file.size > MAX_SIZE_MB * 1024 * 1024)
   if (oversized) {
-    return { key: 'uploadMaxMBSize', params: { size: getMaxSizeMB(oversized) } }
+    return { key: 'uploadMaxMBSize', params: { size: MAX_SIZE_MB } }
   }
   if (currentCount + files.length > MAX_COUNT) {
     return { key: 'uploadMaxFiles', params: { count: MAX_COUNT } }
@@ -61,45 +53,19 @@ export const validateFiles = (files: File[], currentCount: number): TranslationM
   return null
 }
 
-/**
- * 上传失败在附件上显示的文案：与设计稿状态对应的用具体原因，其余统一「上传失败」。
- * 服务端原文多为英文且较长，不直接展示。
- */
 export const describeUploadError = (error: unknown): TranslationMessage => {
-  if (classifyApiError(error) === 'serverBusy') {
-    return { key: 'uploadServerBusy' }
+  switch (classifyApiError(error)) {
+    case 'insufficientBalance':
+      return { key: 'insufficientBalance' }
+    case 'rateLimited':
+      return { key: 'rateLimited' }
+    case 'tooLarge':
+      return { key: 'uploadMaxMBSize', params: { size: MAX_SIZE_MB } }
+    case 'serverBusy':
+      return { key: 'uploadServerBusy' }
+    default:
+      return { key: 'uploadFileStatusFailed' }
   }
-  if (getUploadErrorInfo(error)?.code === 'parseFailed') {
-    return { key: 'uploadParseFailed' }
-  }
-  return { key: 'uploadFileStatusFailed' }
-}
-
-type NoticeListener = (notice: LinkedMessage) => void
-const noticeListeners = new Set<NoticeListener>()
-
-/** 订阅需要额外提示的上传失败（配额达到上限），由界面层转成 toast */
-export const onUploadNotice = (listener: NoticeListener) => {
-  noticeListeners.add(listener)
-  return () => {
-    noticeListeners.delete(listener)
-  }
-}
-
-/** 删除已上传文件的接口文档 */
-const DELETE_FILE_DOCS_URL = 'https://api-docs.deepseek.com/api/delete-file'
-
-/** 文件数或存储空间达到上限：附件上只放得下「上传失败」，原因另用 toast 说明并引导删除旧文件 */
-export const describeUploadQuota = (error: unknown): LinkedMessage | undefined => {
-  const info = getUploadErrorInfo(error)
-  const link = { key: 'uploadDeleteFiles', href: DELETE_FILE_DOCS_URL } as const
-  if (info?.code === 'fileCountLimit') {
-    return { type: 'error', key: 'uploadFileCountLimit', params: { limit: info.limit ?? '' }, link }
-  }
-  if (info?.code === 'storageLimit') {
-    return { type: 'error', key: 'uploadStorageLimit', params: { limit: info.limit ?? '' }, link }
-  }
-  return undefined
 }
 
 type Job = () => Promise<void>
@@ -121,13 +87,7 @@ const next = () => {
 }
 
 /** 排队上传，最多同时上传 MAX_CONCURRENT 个；排队期间中止的任务不会发出请求 */
-const enqueueUpload = (
-  apiKey: string,
-  file: Blob,
-  name: string,
-  isImage: boolean,
-  signal: AbortSignal
-) =>
+const enqueueUpload = (file: Blob, name: string, isImage: boolean, signal: AbortSignal) =>
   new Promise<string>((resolve, reject) => {
     queue.push(async () => {
       if (signal.aborted) {
@@ -136,7 +96,7 @@ const enqueueUpload = (
       }
       try {
         const body = file instanceof File ? file : new File([file], name, { type: file.type })
-        resolve((await uploadFile(apiKey, body, getUploadPurpose(name, isImage), signal)).id)
+        resolve((await uploadFile(body, getUploadPurpose(name, isImage), signal)).id)
       } catch (error) {
         reject(error)
       }
@@ -146,7 +106,7 @@ const enqueueUpload = (
 
 /**
  * 上传任务按附件的本地 id 登记：输入框选中即开始上传，全部成功后携带 serverId 发送，
- * 不会重复上传；导入的历史附件没有任务，发送前按本地原件补传。
+ * 不会重复上传；导入的历史附件没有任务，发送前按云端原件补传。
  * 任务只在内存里，历史附件补传未完成时，刷新后会在下次请求前重新上传。
  */
 export type UploadTask =
@@ -169,7 +129,6 @@ const pending = new Map<string, { promise: Promise<string>; controller: AbortCon
 
 /** 开始（或复用进行中的）上传，返回服务端 file_id；失败时任务记为 error 并抛出原错误 */
 export const uploadAttachment = (
-  apiKey: string,
   id: string,
   blob: Blob,
   name: string,
@@ -181,7 +140,7 @@ export const uploadAttachment = (
   }
   const controller = new AbortController()
   setTask(id, { status: 'uploading' })
-  const promise = enqueueUpload(apiKey, blob, name, isImage, controller.signal)
+  const promise = enqueueUpload(blob, name, isImage, controller.signal)
     .then((serverId) => {
       setTask(id, { status: 'done', serverId })
       return serverId
@@ -195,12 +154,6 @@ export const uploadAttachment = (
           error: describeUploadError(error),
           retryable: isRetryableApiError(error),
         })
-        const notice = describeUploadQuota(error)
-        if (notice) {
-          for (const listener of noticeListeners) {
-            listener(notice)
-          }
-        }
       }
       throw error
     })

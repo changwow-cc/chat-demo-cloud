@@ -1,0 +1,77 @@
+name: chat-demo-cloud
+
+x-service: &service
+  restart: unless-stopped
+  init: true
+  user: "1000:1000"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 80
+  logging:
+    driver: local
+    options:
+      max-size: 5m
+      max-file: "3"
+
+services:
+  app:
+    <<: *service
+    build:
+      context: .
+      target: app
+    image: chat-demo-app:local
+    mem_limit: 680m
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks: [entry, backend]
+    environment:
+      APP_ORIGIN: ${APP_ORIGIN:?Set APP_ORIGIN in .env}
+      GATEWAY_BASE_URL: http://gateway:3001
+      GATEWAY_KEY_FILE: /run/secrets/gateway_key
+      NODE_OPTIONS: --max-old-space-size=320
+    secrets: [gateway_key]
+    volumes:
+      - chat_data:/data
+    depends_on: [gateway]
+
+  gateway:
+    <<: *service
+    image: chat-demo-gateway:local
+    build:
+      context: .
+      target: gateway
+    mem_limit: 460m
+    networks: [backend, upstream]
+    environment:
+      GATEWAY_KEY_HASH_FILE: /run/secrets/gateway_key_hash
+      DEEPSEEK_API_KEY_FILE: /run/secrets/official_key
+      DAILY_CNY: ${DAILY_CNY:-5}
+      MONTHLY_CNY: ${MONTHLY_CNY:-50}
+      DAILY_REQUESTS: ${DAILY_REQUESTS:-300}
+      MONTHLY_REQUESTS: ${MONTHLY_REQUESTS:-5000}
+      REQUESTS_PER_MINUTE: ${REQUESTS_PER_MINUTE:-20}
+      CONCURRENCY: ${CONCURRENCY:-5}
+      MAX_OUTPUT_TOKENS: ${MAX_OUTPUT_TOKENS:-8192}
+      NODE_OPTIONS: --max-old-space-size=220
+    secrets: [gateway_key_hash, official_key]
+    volumes:
+      - gateway_data:/data
+
+networks:
+  entry: {}
+  backend:
+    internal: true
+  upstream: {}
+
+volumes:
+  chat_data: {}
+  gateway_data: {}
+
+secrets:
+  gateway_key:
+    file: ./secrets/gateway_key
+  gateway_key_hash:
+    file: ./secrets/gateway_key_hash
+  official_key:
+    file: ./secrets/official_key

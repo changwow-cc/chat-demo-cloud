@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": ".",
+    "outDir": "build",
+    "target": "ES2023"
+  },
+  "include": ["cloud", "src/env.d.ts"]
+}

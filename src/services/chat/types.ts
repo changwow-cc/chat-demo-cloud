@@ -10,9 +10,9 @@ import type {
 } from '../api/types.js'
 
 /**
- * 消息附件。id 是本地标识（IndexedDB files 表的主键，原件按它存储，所有引用同一 id 的消息共用一份），
- * 导入的附件沿用导出产物里的文件 ID；本地没有原件的附件只展示文件名，不进入请求。
- * serverId 是 Files API 返回的 file_id，导入的数据或尚未上传成功的文件为 null，发送前补传。
+ * id 标识当前账号的云端原件，所有引用同一 id 的消息共用一份。
+ * 导入的附件沿用导出产物里的文件 ID；云端没有原件的附件只展示文件名，不进入请求。
+ * serverId 是上传回执的站内标识，导入的数据或尚未上传成功的文件为 null，发送前补传。
  */
 export type FileAttachment = {
   id: string
