@@ -94,18 +94,19 @@ type Snapshot = { session: Session; revision: string; active: boolean }
 // still belongs to the selected conversation and the current history epoch.
 export async function loadSession(
   id: string,
-  options: { signal?: AbortSignal; forExport?: boolean } = {}
+  options: { signal?: AbortSignal; forExport?: boolean; afterGeneration?: boolean } = {}
 ) {
   const controller = new AbortController()
   const { signal } = controller
   const abort = () => controller.abort()
-  const timer = setTimeout(abort, 315000)
+  const timer = setTimeout(abort, options.afterGeneration ? 10000 : 315000)
   if (options.signal?.aborted) {
     abort()
   } else {
     options.signal?.addEventListener('abort', abort, { once: true })
   }
   try {
+    let lockAttempt = 0
     for (;;) {
       throwIfAborted(signal)
       const write = pending.get(id)
@@ -125,7 +126,12 @@ export async function loadSession(
       if (!result.active) {
         return result
       }
-      await waitFor(1200, signal)
+      // Our interrupted stream should settle quickly. Keep a follow-up write
+      // bounded even if the server hasn't observed the disconnect yet.
+      if (options.afterGeneration && lockAttempt >= lockDelays.length) {
+        throw new Generating()
+      }
+      await waitFor(options.afterGeneration ? lockDelays[lockAttempt++] : 1200, signal)
     }
   } finally {
     clearTimeout(timer)

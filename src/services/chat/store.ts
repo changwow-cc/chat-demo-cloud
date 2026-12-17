@@ -94,6 +94,10 @@ const sameSummary = (a: SessionSummary, b: SessionSummary) =>
 
 const sessionAccess = new Map<string, number>()
 const unsavedSessions = new Set<string>()
+// X-Chat-Revision is announced before the final reply is saved. Without a
+// terminal event, the cached reply may still be missing part of that revision.
+type InterruptedReply = { id: string; refresh?: Promise<void> }
+const interruptedReplies = new Map<string, InterruptedReply>()
 const pendingRenames = new Map<string, { title: string }>()
 /** 保存失败时保留原件，重试成功后才释放。 */
 const pendingFiles = new Map<string, db.StoredFile[]>()
@@ -146,6 +150,7 @@ const trimSessionCache = () => {
   const evicted = new Set(removable.slice(0, ids.length - SESSION_CACHE_LIMIT))
   for (const id of evicted) {
     sessionAccess.delete(id)
+    interruptedReplies.delete(id)
   }
   if (evicted.size > 0) {
     set({
@@ -188,50 +193,86 @@ const updateReply = (sessionId: string, reply: AssistantMessage) =>
     ),
   }))
 
-const persist = (sessionId: string) => {
-  const session = getSession(sessionId)
-  if (session) {
-    unsavedSessions.add(sessionId)
-    if (deletingSessions.has(sessionId)) {
-      return undefined
-    }
-    const epoch = historyEpoch
-    const files = pendingFiles.get(sessionId)
-    return db
-      .saveSession(session, files)
-      .then(() => {
-        if (epoch !== historyEpoch || !getSession(sessionId)) {
-          return
-        }
-        if (pendingFiles.get(sessionId) === files) {
-          pendingFiles.delete(sessionId)
-        }
-        if (getSession(sessionId) === session) {
-          unsavedSessions.delete(sessionId)
-          pendingRenames.delete(sessionId)
-          set((state) => ({
-            sessionSaveErrors: Object.fromEntries(
-              Object.entries(state.sessionSaveErrors).filter(([id]) => id !== sessionId)
-            ),
-          }))
-          trimSessionCache()
-        }
-        return true
-      })
-      .catch((error: unknown) => {
-        db.reportStorageError('save session')(error)
-        if (epoch === historyEpoch && getSession(sessionId)) {
-          set((state) => ({
-            sessionSaveErrors: {
-              ...state.sessionSaveErrors,
-              [sessionId]:
-                error instanceof db.Conflict ? ('conflict' as const) : ('failed' as const),
-            },
-          }))
-        }
-      })
+// Refresh only the interrupted reply. A follow-up may already have added a
+// child or selected another branch. A different revision belongs to another edit.
+function reconcileReply(sessionId: string, interrupted: InterruptedReply) {
+  interrupted.refresh ??= db
+    .loadSession(sessionId, { afterGeneration: true })
+    .then(({ session, revision }) => {
+      if (interruptedReplies.get(sessionId) !== interrupted) {
+        return
+      }
+      const reply = session.messages.find((message) => message.id === interrupted.id)
+      if (revision !== db.revisionOf(sessionId) || reply?.role !== 'assistant') {
+        throw new db.Conflict()
+      }
+      interruptedReplies.delete(sessionId)
+      updateReply(sessionId, reply)
+      if (session.title) {
+        updateSession(sessionId, (local) =>
+          local.title ? local : { ...local, title: session.title }
+        )
+      }
+    })
+    .finally(() => {
+      interrupted.refresh = undefined
+    })
+  return interrupted.refresh
+}
+
+function saveFailed(sessionId: string, epoch: number, error: unknown) {
+  db.reportStorageError('save session')(error)
+  if (epoch === historyEpoch && getSession(sessionId)) {
+    set((state) => ({
+      sessionSaveErrors: {
+        ...state.sessionSaveErrors,
+        [sessionId]: error instanceof db.Conflict ? ('conflict' as const) : ('failed' as const),
+      },
+    }))
   }
-  return undefined
+}
+
+const persist = async (sessionId: string) => {
+  if (!getSession(sessionId)) {
+    return
+  }
+  unsavedSessions.add(sessionId)
+  if (deletingSessions.has(sessionId)) {
+    return
+  }
+  const epoch = historyEpoch
+  try {
+    const interrupted = interruptedReplies.get(sessionId)
+    if (interrupted) {
+      await reconcileReply(sessionId, interrupted)
+    }
+    const session = getSession(sessionId)
+    if (!session || epoch !== historyEpoch || deletingSessions.has(sessionId)) {
+      return
+    }
+    const files = pendingFiles.get(sessionId)
+    await db.saveSession(session, files)
+    if (epoch !== historyEpoch || !getSession(sessionId)) {
+      return
+    }
+    if (pendingFiles.get(sessionId) === files) {
+      pendingFiles.delete(sessionId)
+    }
+    if (getSession(sessionId) === session) {
+      unsavedSessions.delete(sessionId)
+      pendingRenames.delete(sessionId)
+      set((state) => ({
+        sessionSaveErrors: Object.fromEntries(
+          Object.entries(state.sessionSaveErrors).filter(([id]) => id !== sessionId)
+        ),
+      }))
+      trimSessionCache()
+    }
+    return true
+  } catch (error) {
+    saveFailed(sessionId, epoch, error)
+    return
+  }
 }
 
 export const retrySaveSessions = () => {
@@ -422,6 +463,7 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
     }
     sessionAccess.clear()
     unsavedSessions.clear()
+    interruptedReplies.clear()
     pendingRenames.clear()
     pendingFiles.clear()
     clearAllDrafts()
@@ -558,6 +600,7 @@ const removeSessionData = async (id: string): Promise<boolean> => {
     }
     pendingRenames.delete(id)
     sessionAccess.delete(id)
+    interruptedReplies.delete(id)
     unsavedSessions.delete(id)
     pendingFiles.delete(id)
     clearDraft(id)
@@ -747,6 +790,24 @@ export const continueReply = (sessionId: string, messageId: string) => {
   }
   const session = getSession(sessionId)
   if (!session || getStreamController(sessionId)) {
+    return
+  }
+  // Continuation reuses the reply ID. Resolve its prefix before changing it to pending.
+  const interrupted = interruptedReplies.get(sessionId)
+  if (interrupted?.id === messageId) {
+    const epoch = historyEpoch
+    void reconcileReply(sessionId, interrupted)
+      .then(() => {
+        if (epoch === historyEpoch) {
+          continueReply(sessionId, messageId)
+        }
+      })
+      .catch((error: unknown) => {
+        if (epoch === historyEpoch && interruptedReplies.get(sessionId) === interrupted) {
+          unsavedSessions.add(sessionId)
+          saveFailed(sessionId, epoch, error)
+        }
+      })
     return
   }
   const path = getVisibleMessages(session)
@@ -1032,6 +1093,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   }
   set((state) => ({ streaming: { ...state.streaming, [sessionId]: controller } }))
   let serverStarted = false
+  let receivedStop = false
+  let reconciliationFailed = false
   let reply = initial
   let frame = 0
   const flush = () => {
@@ -1056,6 +1119,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         reply = { ...reply, latestReminder }
         updateReply(sessionId, reply)
         if (!(await persist(sessionId))) {
+          reconciliationFailed = interruptedReplies.has(sessionId)
           throw new ApiError('http', { key: 'sessionSaveFailed' })
         }
         throwIfAborted(controller.signal)
@@ -1064,6 +1128,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         })
         const blockIndexes = new Map<number, number>()
         for await (const event of events) {
+          receivedStop ||= event.type === 'message_stop'
           receivedContent ||= event.type === 'content_block_start'
           if (
             event.type === 'message_delta' &&
@@ -1140,6 +1205,9 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
     titleRequests.delete(controller)
     streamFlushes.delete(sessionId)
     cancelAnimationFrame(frame)
+    if (serverStarted && !receivedStop) {
+      interruptedReplies.set(sessionId, { id: reply.id })
+    }
     updateReply(sessionId, reply)
     set((state) => ({
       streaming: Object.fromEntries(
@@ -1147,7 +1215,10 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       ),
     }))
     if (!serverStarted) {
-      persist(sessionId)
+      // Leave a failed reconciliation in unsavedSessions for retry.
+      if (!reconciliationFailed) {
+        persist(sessionId)
+      }
     } else if (manualTitle && !deletingSessions.has(sessionId)) {
       const current = getSession(sessionId)
       if (current) {
