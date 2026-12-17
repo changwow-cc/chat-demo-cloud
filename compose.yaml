@@ -36,6 +36,8 @@ services:
       TRUSTED_PROXY_IP: "${ENTRY_NETWORK_PREFIX:-172.30.73}.1"
       GATEWAY_BASE_URL: http://gateway:3001
       GATEWAY_KEY_FILE: /run/secrets/gateway_key
+      # Large history commits spill SQLite statement journals to disk on a read-only root.
+      SQLITE_TMPDIR: /data
       NODE_OPTIONS: --max-old-space-size=320
     secrets: [gateway_key]
     volumes:
