@@ -62,10 +62,23 @@ const sessionSchema = z.object({
 })
 const path = z.object({ id })
 const stageQuery = z.object({ stage: z.uuid().optional() })
+const stageParams = z.object({ stage: z.uuid() })
 const version = z.uuid().nullable()
-const MB_PER_USER = 384
+const MB_PER_USER = 1024
+const MAX_ROWS_PER_STAGE = 50000
 
-export function historyRoutes(app: FastifyInstance, db: DatabaseSync) {
+export type HistoryLimits = {
+  maxStorageBytes?: number
+  maxRows?: number
+}
+
+export function historyRoutes(
+  app: FastifyInstance,
+  db: DatabaseSync,
+  limits: HistoryLimits = {}
+) {
+  const maxStorageBytes = limits.maxStorageBytes ?? MB_PER_USER * MiB
+  const maxRows = limits.maxRows ?? MAX_ROWS_PER_STAGE
   db.exec(`
     CREATE TABLE IF NOT EXISTS chats(
       uid INTEGER NOT NULL, stage TEXT NOT NULL, id TEXT NOT NULL, revision TEXT NOT NULL,
@@ -131,21 +144,38 @@ export function historyRoutes(app: FastifyInstance, db: DatabaseSync) {
     clearInterval(cleanup)
   })
 
-  function storageCap(uid: number) {
+  function stageUsage(uid: number, targetStage: string) {
     const rows = db
-      .prepare(`SELECT (SELECT count(*) FROM chats WHERE uid=?) +
-      (SELECT count(*) FROM originals WHERE uid=?) AS n`)
-      .get(uid, uid)
-    if (Number(rows?.n) > 20000) {
-      throw new Problem(413, 'storage_full')
-    }
+      .prepare(`SELECT (SELECT count(*) FROM chats WHERE uid=? AND stage=?) +
+      (SELECT count(*) FROM originals WHERE uid=? AND stage=?) AS n`)
+      .get(uid, targetStage, uid, targetStage)
     const bytes = db
       .prepare(`SELECT
-      (SELECT coalesce(sum(length(data)),0) FROM originals WHERE uid=?) +
-      (SELECT coalesce(sum(bytes),0) FROM chats WHERE uid=?) AS n`)
-      .get(uid, uid)
-    if (Number(bytes?.n) > MB_PER_USER * MiB) {
+      (SELECT coalesce(sum(length(data)),0) FROM originals WHERE uid=? AND stage=?) +
+      (SELECT coalesce(sum(bytes),0) FROM chats WHERE uid=? AND stage=?) AS n`)
+      .get(uid, targetStage, uid, targetStage)
+    return { rows: Number(rows?.n), bytes: Number(bytes?.n) }
+  }
+  function storageCap(uid: number, targetStage: string) {
+    const current = stageUsage(uid, targetStage)
+    if (current.rows > maxRows || current.bytes > maxStorageBytes) {
       throw new Problem(413, 'storage_full')
+    }
+    if (targetStage) {
+      const staged = db
+        .prepare(`SELECT
+        (SELECT count(*) FROM chats WHERE uid=? AND stage<>'') +
+        (SELECT count(*) FROM originals WHERE uid=? AND stage<>'') AS rows,
+        (SELECT coalesce(sum(length(data)),0) FROM originals WHERE uid=? AND stage<>'') +
+        (SELECT coalesce(sum(bytes),0) FROM chats WHERE uid=? AND stage<>'') AS bytes`)
+        .get(uid, uid, uid, uid)
+      if (Number(staged?.rows) > maxRows || Number(staged?.bytes) > maxStorageBytes) {
+        db.prepare("DELETE FROM chats WHERE uid=? AND stage<>'' AND stage<>?").run(uid, targetStage)
+        db.prepare("DELETE FROM originals WHERE uid=? AND stage<>'' AND stage<>?").run(
+          uid,
+          targetStage
+        )
+      }
     }
   }
   function list(uid: number) {
@@ -167,6 +197,60 @@ export function historyRoutes(app: FastifyInstance, db: DatabaseSync) {
     }
     return { session: JSON.parse(String(row.data)) as Session, revision: String(row.revision) }
   }
+  function writeRow(
+    uid: number,
+    stage: string,
+    session: Session,
+    expected: string | null,
+    revision = randomUUID()
+  ) {
+    const { id, title, createdAt, updatedAt } = session
+    const old = db
+      .prepare('SELECT revision FROM chats WHERE uid=? AND stage=? AND id=?')
+      .get(uid, stage, id)
+    if ((old?.revision ?? null) !== expected) {
+      throw new Problem(409, 'conflict')
+    }
+    const data = JSON.stringify(session)
+    db.prepare(`INSERT INTO chats VALUES(?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(uid,stage,id) DO UPDATE SET revision=excluded.revision,title=excluded.title,
+      updatedAt=excluded.updatedAt,data=excluded.data,written=excluded.written,bytes=excluded.bytes`).run(
+      uid,
+      stage,
+      id,
+      revision,
+      title,
+      createdAt,
+      updatedAt,
+      data,
+      Date.now(),
+      Buffer.byteLength(data)
+    )
+    db.prepare('DELETE FROM refs WHERE uid=? AND stage=? AND chat=?').run(uid, stage, id)
+    const insert = db.prepare('INSERT OR IGNORE INTO refs VALUES(?,?,?,?)')
+    db.prepare('DELETE FROM receipt_refs WHERE uid=? AND stage=? AND chat=?').run(uid, stage, id)
+    const remember = db.prepare('INSERT OR IGNORE INTO receipt_refs VALUES(?,?,?,?)')
+    const owns = db.prepare('SELECT 1 FROM receipts WHERE uid=? AND handle=?')
+    const ids = new Set<string>()
+    for (const item of session.messages) {
+      if (ids.has(item.id)) {
+        throw new Problem(400)
+      }
+      ids.add(item.id)
+      if (item.role === 'user') {
+        for (const f of item.files) {
+          if (f.serverId && (stage || !owns.get(uid, f.serverId))) {
+            throw new Problem(403, 'invalid_file')
+          }
+          if (f.serverId) {
+            remember.run(uid, stage, id, f.serverId)
+          }
+          insert.run(uid, stage, id, f.id)
+        }
+      }
+    }
+    return { revision }
+  }
   function write(
     uid: number,
     stage: string,
@@ -175,53 +259,9 @@ export function historyRoutes(app: FastifyInstance, db: DatabaseSync) {
     revision = randomUUID()
   ) {
     return transaction(db, () => {
-      const { id, title, createdAt, updatedAt } = session
-      const old = db
-        .prepare('SELECT revision FROM chats WHERE uid=? AND stage=? AND id=?')
-        .get(uid, stage, id)
-      if ((old?.revision ?? null) !== expected) {
-        throw new Problem(409, 'conflict')
-      }
-      const data = JSON.stringify(session)
-      db.prepare(`INSERT INTO chats VALUES(?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(uid,stage,id) DO UPDATE SET revision=excluded.revision,title=excluded.title,
-        updatedAt=excluded.updatedAt,data=excluded.data,written=excluded.written,bytes=excluded.bytes`).run(
-        uid,
-        stage,
-        id,
-        revision,
-        title,
-        createdAt,
-        updatedAt,
-        data,
-        Date.now(),
-        Buffer.byteLength(data)
-      )
-      db.prepare('DELETE FROM refs WHERE uid=? AND stage=? AND chat=?').run(uid, stage, id)
-      const insert = db.prepare('INSERT OR IGNORE INTO refs VALUES(?,?,?,?)')
-      db.prepare('DELETE FROM receipt_refs WHERE uid=? AND stage=? AND chat=?').run(uid, stage, id)
-      const remember = db.prepare('INSERT OR IGNORE INTO receipt_refs VALUES(?,?,?,?)')
-      const owns = db.prepare('SELECT 1 FROM receipts WHERE uid=? AND handle=?')
-      const ids = new Set<string>()
-      for (const item of session.messages) {
-        if (ids.has(item.id)) {
-          throw new Problem(400)
-        }
-        ids.add(item.id)
-        if (item.role === 'user') {
-          for (const f of item.files) {
-            if (f.serverId && (stage || !owns.get(uid, f.serverId))) {
-              throw new Problem(403, 'invalid_file')
-            }
-            if (f.serverId) {
-              remember.run(uid, stage, id, f.serverId)
-            }
-            insert.run(uid, stage, id, f.id)
-          }
-        }
-      }
-      storageCap(uid)
-      return { revision }
+      const result = writeRow(uid, stage, session, expected, revision)
+      storageCap(uid, stage)
+      return result
     })
   }
 
@@ -241,7 +281,7 @@ export function historyRoutes(app: FastifyInstance, db: DatabaseSync) {
     }
     return { ...record, active }
   })
-  app.put('/chats/:id', async (req) => {
+  app.put('/chats/:id', { bodyLimit: 16 * MiB }, async (req) => {
     const { uid } = identity(req)
     const { stage = '' } = stageQuery.parse(req.query)
     const data = z.object({ revision: version, session: sessionSchema }).parse(req.body)
@@ -301,7 +341,7 @@ export function historyRoutes(app: FastifyInstance, db: DatabaseSync) {
         data,
         Date.now()
       )
-      storageCap(uid)
+      storageCap(uid, stage)
       return { ok: true }
     })
   })
@@ -318,16 +358,72 @@ export function historyRoutes(app: FastifyInstance, db: DatabaseSync) {
       .header('X-Media-Type', String(row.media))
       .send(Buffer.from(row.data as Uint8Array))
   })
+  app.post('/staging/:stage/chats', { bodyLimit: 16 * MiB }, async (req) => {
+    const { uid } = identity(req)
+    const { stage } = stageParams.parse(req.params)
+    const { sessions } = z
+      .object({ sessions: z.array(sessionSchema).min(1).max(256) })
+      .parse(req.body)
+    return transaction(db, () => {
+      for (const session of sessions) {
+        writeRow(uid, stage, normalizeSession(session as Session), null)
+      }
+      storageCap(uid, stage)
+      return { count: sessions.length }
+    })
+  })
+  app.patch('/staging/:stage/file-types', async (req) => {
+    const { uid } = identity(req)
+    const { stage } = stageParams.parse(req.params)
+    const { sessionIds, types } = z
+      .object({
+        sessionIds: z.array(id).min(1).max(1000),
+        types: z.record(id, z.string().max(256)),
+      })
+      .parse(req.body)
+    return transaction(db, () => {
+      const select = db.prepare('SELECT data FROM chats WHERE uid=? AND stage=? AND id=?')
+      const update = db.prepare(
+        'UPDATE chats SET data=?,written=?,bytes=? WHERE uid=? AND stage=? AND id=?'
+      )
+      const now = Date.now()
+      for (const chatId of sessionIds) {
+        const row = select.get(uid, stage, chatId)
+        if (!row) {
+          continue
+        }
+        const session = JSON.parse(String(row.data)) as Session
+        let changed = false
+        for (const item of session.messages) {
+          if (item.role !== 'user') {
+            continue
+          }
+          for (const f of item.files) {
+            if (Object.hasOwn(types, f.id) && f.mimeType !== types[f.id]) {
+              f.mimeType = types[f.id]
+              changed = true
+            }
+          }
+        }
+        if (changed) {
+          const data = JSON.stringify(session)
+          update.run(data, now, Buffer.byteLength(data), uid, stage, chatId)
+        }
+      }
+      storageCap(uid, stage)
+      return { ok: true }
+    })
+  })
   app.delete('/staging/:stage', async (req) => {
     const { uid } = identity(req)
-    const { stage } = z.object({ stage: z.uuid() }).parse(req.params)
+    const { stage } = stageParams.parse(req.params)
     db.prepare('DELETE FROM chats WHERE uid=? AND stage=?').run(uid, stage)
     db.prepare('DELETE FROM originals WHERE uid=? AND stage=?').run(uid, stage)
     return { ok: true }
   })
   app.post('/staging/:stage/commit', async (req) => {
     const { uid } = identity(req)
-    const { stage } = z.object({ stage: z.uuid() }).parse(req.params)
+    const { stage } = stageParams.parse(req.params)
     const { versions, count } = z
       .object({ versions: z.record(id, z.uuid()), count: z.int().nonnegative() })
       .parse(req.body)
@@ -342,6 +438,7 @@ export function historyRoutes(app: FastifyInstance, db: DatabaseSync) {
       ) {
         throw new Problem(409, 'conflict')
       }
+      storageCap(uid, stage)
       db.prepare("DELETE FROM chats WHERE uid=? AND stage=''").run(uid)
       db.prepare("DELETE FROM originals WHERE uid=? AND stage=''").run(uid)
       db.prepare("UPDATE chats SET stage='' WHERE uid=? AND stage=?").run(uid, stage)

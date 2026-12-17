@@ -468,3 +468,108 @@ test('login and password validation have independent attempt limits', async (t) 
     200
   )
 })
+
+test('batch staging handles >4 MiB sessions, backfills image MIME types, and commits cleanly', async (t) => {
+  const env = await fixture()
+  t.after(env.close)
+  const a = await env.client('alice')
+  const stage = randomUUID()
+  const big = sample()
+  big.id = 'big-chat'
+  const first = big.messages[0]
+  assert.ok(first.role === 'user')
+  first.content = 'x'.repeat(5 * 1024 * 1024)
+  first.files = [
+    {
+      id: 'img1',
+      serverId: null,
+      name: 'photo.png',
+      isImage: true,
+      size: 8,
+      mimeType: '',
+    },
+  ]
+  const small = sample()
+  small.id = 'small-chat'
+  const staged = await a.post('staging/' + stage + '/chats', { sessions: [big, small] })
+  assert.equal(staged.status, 200)
+  assert.deepEqual(await staged.json(), { count: 2 })
+  const patched = await a.post(
+    'staging/' + stage + '/file-types',
+    { sessionIds: ['big-chat'], types: { img1: 'image/png' } },
+    'PATCH'
+  )
+  assert.equal(patched.status, 200)
+  const committed = await a.post('staging/' + stage + '/commit', { versions: {}, count: 2 })
+  assert.equal(committed.status, 200)
+  const loaded = await (await a.send('chats/big-chat')).json()
+  assert.equal(loaded.session.messages[0].content.length, 5 * 1024 * 1024)
+  assert.equal(loaded.session.messages[0].files[0].mimeType, 'image/png')
+  // Saving an updated >4 MiB session after import also succeeds.
+  const updated = await a.post(
+    'chats/big-chat',
+    { session: loaded.session, revision: loaded.revision },
+    'PUT'
+  )
+  assert.equal(updated.status, 200)
+})
+
+test('staging quota does not double-count live data, evicts abandoned stages, and enforces per-stage limits', async (t) => {
+  const env = await fixture(false, undefined, { maxStorageBytes: 100 * 1024 })
+  t.after(env.close)
+  const a = await env.client('alice')
+  const makeSized = (chatId: string, bytes: number): Session => {
+    const s = sample()
+    s.id = chatId
+    const first = s.messages[0]
+    assert.ok(first.role === 'user')
+    first.content = 'a'.repeat(bytes)
+    return s
+  }
+  const liveRev = await save(a, makeSized('chat1', 70 * 1024))
+  // Staging a 70 KiB replacement alongside 70 KiB live must succeed.
+  const abandonedStage = randomUUID()
+  assert.equal(
+    (
+      await a.post('staging/' + abandonedStage + '/chats', {
+        sessions: [makeSized('abandoned', 70 * 1024)],
+      })
+    ).status,
+    200
+  )
+  // Starting a fresh import evicts the abandoned stage instead of failing with 413.
+  const freshStage = randomUUID()
+  assert.equal(
+    (
+      await a.post('staging/' + freshStage + '/chats', {
+        sessions: [makeSized('replacement', 70 * 1024)],
+      })
+    ).status,
+    200
+  )
+  assert.equal(
+    env.appDB.prepare('SELECT count(*) AS n FROM chats WHERE stage=?').get(abandonedStage)?.n,
+    0
+  )
+  // A single stage exceeding the quota is still rejected.
+  const oversizedStage = randomUUID()
+  assert.equal(
+    (
+      await a.post('staging/' + oversizedStage + '/chats', {
+        sessions: [makeSized('too-big', 110 * 1024)],
+      })
+    ).status,
+    413
+  )
+  // Committing the valid replacement succeeds and replaces live data.
+  assert.equal(
+    (await a.post('staging/' + freshStage + '/commit', { versions: { chat1: liveRev }, count: 1 }))
+      .status,
+    200
+  )
+  const list = (await (await a.send('chats')).json()) as { id: string }[]
+  assert.deepEqual(
+    list.map((row) => row.id),
+    ['replacement']
+  )
+})

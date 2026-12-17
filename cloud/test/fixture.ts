@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { resolve } from 'node:path'
 import { digest } from '../common.js'
 import { application } from '../app/service.js'
+import type { HistoryLimits } from '../app/history.js'
 import { accounts } from '../app/auth.js'
 import { gateway } from '../gateway/service.js'
 import { policy } from '../gateway/quota.js'
@@ -45,7 +46,11 @@ export function mockStream(text = 'A cloud reply', behavior = 'normal') {
   )
 }
 export type MockRequest = { url: string; init: RequestInit }
-export async function fixture(serve = false, requestTimeoutMs?: number) {
+export async function fixture(
+  serve = false,
+  requestTimeoutMs?: number,
+  historyLimits?: HistoryLimits
+) {
   const appDB = new DatabaseSync(':memory:')
   const gatewayDB = new DatabaseSync(':memory:')
   const calls: MockRequest[] = []
@@ -80,6 +85,7 @@ export async function fixture(serve = false, requestTimeoutMs?: number) {
     gateway: gatewayUrl,
     key: privateKey,
     requestTimeoutMs,
+    historyLimits,
     staticRoot: serve ? resolve('dist') : undefined,
   })
   const address = await app.listen({ host: '127.0.0.1', port: serve ? 17450 : 0 })

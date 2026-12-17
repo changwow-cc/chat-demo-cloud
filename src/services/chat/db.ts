@@ -53,19 +53,31 @@ function waitFor(task: number | Promise<unknown>, signal?: AbortSignal | null) {
 // Aborting fetch does not acknowledge that the server has committed the partial
 // reply. Retry only a reported live lock, replaying the exact same revision.
 const lockDelays = [80, 160, 320, 640]
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
+const busyDelays = [100, 250, 500, 1000, 2000]
+async function api<T>(
+  path: string,
+  init?: RequestInit,
+  options: { retryBusy?: boolean } = {}
+): Promise<T> {
+  for (let lockAttempt = 0, busyAttempt = 0; ; ) {
     const response = await call(path, init)
     if (response.status === 409) {
       const body = await response.json().catch(() => null)
       if (body?.error?.message !== 'generating') {
         throw new Conflict()
       }
-      if (attempt >= lockDelays.length) {
+      if (lockAttempt >= lockDelays.length) {
         throw new Generating()
       }
-      await waitFor(lockDelays[attempt], init?.signal)
+      await waitFor(lockDelays[lockAttempt++], init?.signal)
       continue
+    }
+    if (options.retryBusy && response.status === 429) {
+      const body = await response.json().catch(() => null)
+      if (body?.error?.message === 'busy' && busyAttempt < busyDelays.length) {
+        await waitFor(busyDelays[busyAttempt++], init?.signal)
+        continue
+      }
     }
     if (!response.ok) {
       throw new Error('Cloud storage error ' + response.status)
@@ -139,12 +151,16 @@ export async function loadSession(
   }
 }
 
-async function sendFile(file: StoredFile, query = '') {
-  await api('originals/' + encodeURIComponent(file.id) + query, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/octet-stream', 'X-Media-Type': file.blob.type },
-    body: file.blob,
-  })
+async function sendFile(file: StoredFile, query = '', options?: { retryBusy?: boolean }) {
+  await api(
+    'originals/' + encodeURIComponent(file.id) + query,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-Media-Type': file.blob.type },
+      body: file.blob,
+    },
+    options
+  )
 }
 export function saveSession(session: Session, files: StoredFile[] = []) {
   return ordered(session.id, async () => {
@@ -189,61 +205,120 @@ export async function loadFile(id: string) {
   return blob.slice(0, blob.size, response.headers.get('X-Media-Type') ?? '')
 }
 
-// Upload ZIP entries into a separate namespace. The final transaction checks the snapshot
-// seen by this tab, so a replacement cannot silently delete changes on another device.
+// Stream ZIP entries directly into a separate server staging namespace instead of buffering
+// sessions in browser memory. The final transaction checks the snapshot seen by this tab,
+// so a replacement cannot silently delete changes on another device.
+const STAGING_BATCH_BYTES = 4 * 1024 * 1024
+const STAGING_BATCH_COUNT = 256
+const encoder = new TextEncoder()
 let stage = ''
-const imported = new Map<string, Session>()
-let stagedSize = 0
+let stageDirty = false
+let stagedCount = 0
 export async function clearStaging() {
   await Promise.allSettled(pending.values())
-  if (stage) {
-    await api('staging/' + stage, { method: 'DELETE' })
+  if (stage && stageDirty) {
+    await api('staging/' + stage, { method: 'DELETE' }, { retryBusy: true })
   }
   stage = crypto.randomUUID()
-  imported.clear()
-  stagedSize = 0
+  stageDirty = false
+  stagedCount = 0
 }
 export async function addStagingSessions(sessions: Session[]) {
-  stagedSize += JSON.stringify(sessions).length
-  if (stagedSize > 32 * 1024 * 1024) {
-    throw new Error('History too large')
+  if (!sessions.length) {
+    return
+  }
+  if (!stage) {
+    stage = crypto.randomUUID()
+  }
+  stageDirty = true
+  let chunk: string[] = []
+  let chunkBytes = 16
+  const flush = async () => {
+    if (!chunk.length) {
+      return
+    }
+    const count = chunk.length
+    const body = '{"sessions":[' + chunk.join(',') + ']}'
+    chunk = []
+    chunkBytes = 16
+    await api(
+      'staging/' + stage + '/chats',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+      },
+      { retryBusy: true }
+    )
+    stagedCount += count
   }
   for (const session of sessions) {
-    imported.set(session.id, session)
+    const serialized = JSON.stringify(session)
+    const size = encoder.encode(serialized).byteLength + 1
+    if (chunk.length > 0 && chunkBytes + size > STAGING_BATCH_BYTES) {
+      await flush()
+    }
+    chunk.push(serialized)
+    chunkBytes += size
+    if (chunk.length >= STAGING_BATCH_COUNT || chunkBytes >= STAGING_BATCH_BYTES) {
+      await flush()
+    }
   }
+  await flush()
 }
 export async function saveStagingFiles(files: StoredFile[]) {
+  if (!files.length) {
+    return
+  }
+  if (!stage) {
+    stage = crypto.randomUUID()
+  }
+  stageDirty = true
   for (const file of files) {
-    await sendFile(file, '?stage=' + stage)
+    await sendFile(file, '?stage=' + stage, { retryBusy: true })
   }
 }
 export async function updateStagingFileTypes(
   types: ReadonlyMap<string, string>,
   sessionIds: ReadonlySet<string>
 ) {
-  for (const id of sessionIds) {
-    for (const message of imported.get(id)?.messages ?? []) {
-      if (message.role === 'user') {
-        for (const file of message.files) {
-          file.mimeType = types.get(file.id) ?? ''
-        }
-      }
+  if (sessionIds.size === 0 || !stage) {
+    return
+  }
+  const mapped: Record<string, string> = {}
+  for (const [id, type] of types) {
+    if (type) {
+      mapped[id] = type
     }
+  }
+  if (Object.keys(mapped).length === 0) {
+    return
+  }
+  stageDirty = true
+  const ids = [...sessionIds]
+  for (let offset = 0; offset < ids.length; offset += 500) {
+    await api(
+      'staging/' + stage + '/file-types',
+      json({ sessionIds: ids.slice(offset, offset + 500), types: mapped }, 'PATCH'),
+      { retryBusy: true }
+    )
   }
 }
 export async function commitStaging() {
-  for (const session of imported.values()) {
-    await api(chatPath(session.id) + '?stage=' + stage, json({ session, revision: null }, 'PUT'))
+  if (!stage) {
+    stage = crypto.randomUUID()
   }
   const list = await api<Summary[]>(
     'staging/' + stage + '/commit',
     json({
       versions: Object.fromEntries(revisions),
-      count: imported.size,
-    })
+      count: stagedCount,
+    }),
+    { retryBusy: true }
   )
   stage = ''
-  imported.clear()
+  stageDirty = false
+  stagedCount = 0
   return remember(list)
 }
 export const reportStorageError = (action: string) => (error: unknown) => {

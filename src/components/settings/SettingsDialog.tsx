@@ -17,6 +17,7 @@ import {
   exportHistory,
   importHistory,
 } from '../../services/chat/backup.js'
+import { reportStorageError } from '../../services/chat/db.js'
 import { useChatStore } from '../../services/chat/store.js'
 import { regionCodes, getRegionName, provinces } from '../../services/location.js'
 import {
@@ -457,7 +458,10 @@ const useHistoryImport = () => {
         setProgress({ processed, total })
       )
       setStatus({ key: count === 1 ? 'historyImportedOne' : 'historyImported', params: { count } })
-    } catch {
+    } catch (error) {
+      if (!(error instanceof BackupError)) {
+        reportStorageError('import history')(error)
+      }
       setStatus({ key: 'historyImportFailed', error: true })
     } finally {
       importing.current = false

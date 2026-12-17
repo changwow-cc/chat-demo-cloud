@@ -196,6 +196,11 @@ export const importArchive = async (
             continue
           }
           for (const attachment of message.files) {
+            const detected = stored.get(attachment.id)
+            if (detected) {
+              attachment.mimeType = detected
+              continue
+            }
             let sessions = fileSessions.get(attachment.id)
             if (!sessions) {
               sessions = new Set()

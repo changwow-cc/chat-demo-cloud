@@ -25,7 +25,7 @@ import {
   usage,
 } from '../common.js'
 import { authRoutes, identity } from './auth.js'
-import { historyRoutes, id } from './history.js'
+import { historyRoutes, id, type HistoryLimits } from './history.js'
 import { getVisibleMessages } from '../../src/services/chat/branches.js'
 import { applyEvent, settleReply, toRequestMessages } from '../../src/services/chat/reply.js'
 import type { AssistantMessage } from '../../src/services/chat/types.js'
@@ -37,6 +37,7 @@ type Config = {
   staticRoot?: string
   trustedProxy?: string
   requestTimeoutMs?: number
+  historyLimits?: HistoryLimits
 }
 
 export function application(db: DatabaseSync, config: Config) {
@@ -85,7 +86,7 @@ export function application(db: DatabaseSync, config: Config) {
   app.register(
     async (api) => {
       authRoutes(api, db, config.origin)
-      const history = historyRoutes(api, db)
+      const history = historyRoutes(api, db, config.historyLimits)
       const calls =
         db.prepare(`INSERT INTO activity(uid,kind,day,calls,input,output) VALUES(?,?,?,?,?,?)
       ON CONFLICT(uid,kind,day) DO UPDATE SET calls=calls+excluded.calls,input=input+excluded.input,output=output+excluded.output`)
